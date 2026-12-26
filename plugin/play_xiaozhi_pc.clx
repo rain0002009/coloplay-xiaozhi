@@ -1,0 +1,19 @@
+coloX-4
+version 14
+name:xiaozhi_pc
+author:coloplay-xiaozhi
+desc:Xiaozhi AI voice assistant with MCP Windows PC shutdown control (ws/wss + opus)
+
+__lua__
+
+usemod('net')
+usemod('mic')
+
+#include lib/colox_net.lua
+#include lib/colox_ws.lua
+#include src/config.lua
+#include src/lan_http.lua
+#include src/pc_control.lua
+#include src/mcp.lua
+#include src/ui.lua
+#include src/xiaozhi_app.lua

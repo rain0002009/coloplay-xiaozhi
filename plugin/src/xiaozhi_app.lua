@@ -1,0 +1,677 @@
+-------------------------------------------------------------------------------
+-- xiaozhi_app.lua — COLO PLAY 小智 AI 语音助手主程序（含 MCP 电脑关机 + 可选唤醒接口）
+--
+-- 核心功能：
+-- 1. OTA 与 xiaozhi.me 激活绑定（兼容官方接口及自建 xiaozhi-esp32-server）
+-- 2. wss:// / ws:// 双向 Opus 语音对话（micpoll 16kHz/60ms 上行 + wave 下行 + 打断 + 回声排空）
+-- 3. MCP JSON-RPC 2.0 协议支持（shutdown_pc / cancel_shutdown / get_pc_status / set_volume）
+-- 4. 旋钮调音量、按键开始/打断、双击返回键退出会话
+-- 5. 预留可选局域网 UDP 唤醒监听（wake_udp_port > 0 时启用）
+-------------------------------------------------------------------------------
+
+cjson = cjson or require("cjson")
+cjson_safe = cjson_safe or require("cjson_safe")
+
+xz = {
+    OTA_URL = XZ_DEFAULTS.ota_url,
+    UA = XZ_DEFAULTS.user_agent,
+    state = "boot", -- boot | ota | activate | ready | connecting | listening | speaking | error
+    err = nil,
+    cfg = {},
+    devid = "",
+    session_id = nil,
+    ws = nil,
+    last_rx = 0,
+    reauth = false,
+    msgs = {},
+    audio_n = 0,
+    abort_req = false,
+    pending_resume = false,
+    thinking = false,
+    sess_gen = 0,
+    vol = 60,
+    vol_t = nil,
+    t0 = -10,
+    http_cb = nil,
+    http_done = true,
+    act_code = nil,
+    act_msg = nil,
+    act_t = 0,
+    act_tries = 0,
+    pc_notice = nil,
+    pc_notice_t = nil,
+    pc_deadline = nil,
+    wake_srv = nil,
+}
+
+-- 生成 RFC 4122 UUID v4
+function xz_gen_uuid()
+    local bytes = {}
+    for i = 1, 16 do
+        bytes[i] = math.floor(rnd(256))
+    end
+    bytes[7] = (bytes[7] & 0x0f) | 0x40
+    bytes[9] = (bytes[9] & 0x3f) | 0x80
+    local function h(i) return string.format("%02x", bytes[i]) end
+    return h(1)..h(2)..h(3)..h(4).."-"..h(5)..h(6).."-"..h(7)..h(8).."-"..h(9)..h(10).."-"..h(11)..h(12)..h(13)..h(14)..h(15)..h(16)
+end
+
+-- 获取设备 MAC 地址（缺失时基于 UUID 派生固定本地 MAC）
+function xz_mac()
+    local m = svcget and svcget("$wifi.mac") or nil
+    if type(m) == "string" and m ~= "00:00:00:00:00:00" and #m >= 17 then
+        return m:lower()
+    end
+    local hex = (xz.cfg.uuid or "000000000000"):gsub("%-", "")
+    local b = {}
+    for i = 1, 6 do
+        b[i] = tonumber(hex:sub(i * 2 - 1, i * 2), 16) or 0
+    end
+    b[1] = (b[1] & 0xfc) | 0x02
+    return string.format("02:%02x:%02x:%02x:%02x:%02x", b[2], b[3], b[4], b[5], b[6])
+end
+
+-- 将编译期默认配置与设备持久化 xiaozhi.cfg 合并
+function xz_cfg_load()
+    local raw = __cfgread and __cfgread("xiaozhi.cfg") or nil
+    local c = raw and cjson_safe.decode(raw) or nil
+    if type(c) ~= "table" then c = {} end
+
+    -- 用 XZ_DEFAULTS 填充缺失字段（不覆盖用户已有持久化值）
+    for k, v in pairs(XZ_DEFAULTS) do
+        if c[k] == nil then
+            c[k] = v
+        end
+    end
+
+    local dirty = false
+    if type(c.uuid) ~= "string" or #c.uuid ~= 36 then
+        c.uuid = xz_gen_uuid()
+        dirty = true
+    end
+
+    xz.cfg = c
+    xz.OTA_URL = (type(c.ota_url) == "string" and #c.ota_url > 0) and c.ota_url or XZ_DEFAULTS.ota_url
+    xz.UA = (type(c.user_agent) == "string" and #c.user_agent > 0) and c.user_agent or XZ_DEFAULTS.user_agent
+    if type(c.deviceid) == "string" and #c.deviceid == 17 then
+        xz.devid = c.deviceid:lower()
+    else
+        xz.devid = xz_mac()
+    end
+
+    if dirty then xz_cfg_save(c) end
+end
+
+function xz_cfg_save(c)
+    c = c or xz.cfg
+    xz.cfg = c
+    if __cfgwrite then
+        __cfgwrite("xiaozhi.cfg", cjson.encode(c))
+    end
+end
+
+-- 发起 HTTP 请求（真机走 svcreq("http") 原生 TLS；若为 http:// 且无 svcreq 则回落 lan_http）
+function xz_http(method, url, headers, reqdata, timeout, cb)
+    if svcset and svcreq then
+        xz.http_cb = cb
+        xz.http_done = false
+        svcset("xz", "h1", {
+            sn = 1,
+            stat = 0,
+            url = url,
+            method = method,
+            headers = headers,
+            reqdata = reqdata or "",
+            conntm = 8000,
+            timeout = timeout or 15000,
+        })
+        svcreq("http", "xz.h1")
+        return
+    end
+
+    -- 桌面模拟器回落（仅支持 http:// 自建后端）
+    if url:sub(1, 7):lower() == "http://" and copas and copas.addthread then
+        copas.addthread(function()
+            local resp, err = lan_http.request({
+                method = (method == 1) and "POST" or "GET",
+                url = url,
+                headers = headers,
+                body = reqdata or "",
+                timeout = math.max(2, math.floor((timeout or 15000) / 1000)),
+            })
+            if cb then
+                if resp then
+                    cb({ ret = resp.status, rdata = resp.body }, resp.body)
+                else
+                    cb(nil, err)
+                end
+            end
+        end)
+    elseif cb then
+        cb(nil, "当前环境不支持 HTTPS HTTP 服务")
+    end
+end
+
+function xz_http_poll()
+    if xz.http_cb == nil or xz.http_done then return end
+    local st = svcget and svcget("xz.h1.stat") or nil
+    if st == 3 then
+        xz.http_done = true
+        local d = svcget("xz.h1")
+        local cb = xz.http_cb
+        xz.http_cb = nil
+        cb(d, d and d.rdata or nil)
+    elseif st == -1 then
+        xz.http_done = true
+        local cb = xz.http_cb
+        xz.http_cb = nil
+        cb(nil, "svc error")
+    end
+end
+
+-- OTA 与激活流程（若配置了 direct_ws_url 则跳过 OTA 直连自建后端）
+function xz_ota()
+    if type(xz.cfg.direct_ws_url) == "string" and #xz.cfg.direct_ws_url > 0 then
+        xz.cfg.url = xz.cfg.direct_ws_url
+        xz.cfg.token = xz.cfg.direct_ws_token or ""
+        xz.reauth = false
+        xz.state = "ready"
+        return
+    end
+
+    xz.state = "ota"
+    local body = cjson.encode({
+        version = 2,
+        language = "zh-CN",
+        mac_address = xz.devid,
+        uuid = xz.cfg.uuid,
+        chip_model_name = "esp32s3",
+        application = {
+            name = xz.cfg.app_name or XZ_DEFAULTS.app_name,
+            version = xz.cfg.app_version or XZ_DEFAULTS.app_version,
+        },
+        board = {
+            type = "coloplay-clx",
+            name = "coloplay-v1",
+            mac = xz.devid,
+        },
+        display = {
+            monochrome = false,
+            width = 240,
+            height = 240,
+        },
+    })
+
+    xz_http(1, xz.OTA_URL, {
+        ["Content-Type"] = "application/json",
+        ["Activation-Version"] = "1",
+        ["Device-Id"] = xz.devid,
+        ["Client-Id"] = xz.cfg.uuid,
+        ["User-Agent"] = xz.UA,
+        ["Accept-Language"] = "zh-CN",
+    }, body, 15000, function(resp, rdata)
+        if not resp or resp.ret ~= 200 or not rdata then
+            xz.state = "error"
+            xz.err = "OTA 失败 " .. tostring(resp and resp.ret or rdata)
+            return
+        end
+        local data = cjson_safe.decode(rdata)
+        if type(data) ~= "table" then
+            xz.state = "error"
+            xz.err = "OTA 响应解析失败"
+            return
+        end
+
+        if type(data.websocket) == "table" and type(data.websocket.url) == "string" then
+            xz.cfg.url = data.websocket.url
+            xz.cfg.token = type(data.websocket.token) == "string" and data.websocket.token or ""
+            xz_cfg_save()
+        end
+
+        if type(data.activation) == "table" and type(data.activation.code) == "string" and #data.activation.code > 0 then
+            xz.act_code = data.activation.code
+            xz.act_msg = data.activation.message or "请在 xiaozhi.me 绑定本设备"
+            xz.act_tries = 0
+            xz.state = "activate"
+            xz.act_t = time()
+            return
+        end
+
+        if not xz.cfg.url or #xz.cfg.url == 0 then
+            xz.state = "error"
+            xz.err = "OTA 未下发 websocket 配置"
+            return
+        end
+
+        xz.reauth = false
+        xz.state = "ready"
+    end)
+end
+
+function xz_activate_poll()
+    if (time() - xz.act_t) < 3 then return end
+    xz.act_t = time()
+    xz.act_tries = xz.act_tries + 1
+    if xz.act_tries > 10 then
+        xz_ota()
+        return
+    end
+    local act_url = xz.OTA_URL
+    if act_url:sub(-1) ~= "/" then act_url = act_url .. "/" end
+    xz_http(1, act_url .. "activate", {
+        ["Content-Type"] = "application/json",
+        ["Activation-Version"] = "1",
+        ["Device-Id"] = xz.devid,
+        ["Client-Id"] = xz.cfg.uuid,
+        ["User-Agent"] = xz.UA,
+    }, "{}", 10000, function(resp)
+        if resp and resp.ret == 200 then
+            xz.act_code = nil
+            xz_ota()
+        end
+    end)
+end
+
+-- 发送 WebSocket JSON 文本帧（自动附加 session_id）
+function xz_send_json(tbl)
+    if not xz.ws or xz.ws:isclosed() then return end
+    if xz.session_id and tbl.session_id == nil then
+        tbl.session_id = xz.session_id
+    end
+    xz.ws:send(cjson.encode(tbl), "text")
+end
+
+-- 握手：声明支持 MCP 协议与 16kHz/60ms 单声道 Opus
+function xz_hello()
+    xz_send_json({
+        type = "hello",
+        version = 1,
+        features = {
+            mcp = true,
+        },
+        transport = "websocket",
+        audio_params = {
+            format = "opus",
+            sample_rate = 16000,
+            channels = 1,
+            frame_duration = 60,
+        },
+    })
+end
+
+function xz_listen_start()
+    xz_send_json({
+        type = "listen",
+        state = "start",
+        mode = "auto",
+    })
+end
+
+function xz_abort()
+    xz.abort_req = true
+    if wave then wave("R") end
+end
+
+function xz_set_volume(v)
+    xz.vol = math.max(0, math.min(70, math.floor(v)))
+    if svcreq then
+        svcreq("ex", "config:vol:" .. tostring(xz.vol))
+    end
+    xz.vol_t = time()
+end
+
+-- 更新屏幕上的电脑电源操作提示条
+local function xz_on_pc_notice(text, countdown_sec)
+    xz.pc_notice = text
+    xz.pc_notice_t = time()
+    if countdown_sec and countdown_sec > 0 then
+        xz.pc_deadline = time() + countdown_sec
+    else
+        xz.pc_deadline = nil
+    end
+    xz_ui_add("sys", text)
+end
+
+-- 配置 Opus 编解码器
+local function xz_audio_init(dec_sr, dec_fd)
+    if statctl then
+        statctl("oers", 16000)
+        statctl("oedm", 60)
+        statctl("oecp", 0)
+        statctl("orst", 0)
+        statctl("odrs", dec_sr or 16000)
+        statctl("oddm", dec_fd or 60)
+        statctl("orst", 1)
+    end
+    if wave then wave("I") end
+    if micpoll then micpoll(1) end
+end
+
+-- 处理来自服务端的 MCP JSON-RPC 请求
+local function xz_handle_mcp(msg)
+    if type(msg.payload) ~= "table" then return end
+    local sid = msg.session_id or xz.session_id
+    mcp.handle_payload(msg.payload, function(reply_payload)
+        xz_send_json({
+            session_id = sid,
+            type = "mcp",
+            payload = reply_payload,
+        })
+    end, {
+        cfg = xz.cfg,
+        set_volume = xz_set_volume,
+        on_pc_notice = xz_on_pc_notice,
+        pc = pc_control,
+    })
+end
+
+-- 启动小智语音会话
+function xz_session_start()
+    if xz.state ~= "ready" and xz.state ~= "error" then return end
+    if not xz.cfg.url or #xz.cfg.url == 0 then
+        xz_ota()
+        return
+    end
+
+    xz.state = "connecting"
+    xz.msgs = {}
+    xz.audio_n = 0
+    xz.abort_req = false
+    xz.pending_resume = false
+    xz.thinking = false
+    xz.sess_gen = (xz.sess_gen or 0) + 1
+    local my_gen = xz.sess_gen
+
+    copas.addthread(function()
+        local sock, err
+        local retries = 0
+        while true do
+            local headers = {
+                ["Protocol-Version"] = "1",
+                ["Device-Id"] = xz.devid,
+                ["Client-Id"] = xz.cfg.uuid,
+                ["User-Agent"] = xz.UA,
+            }
+            local tok = xz.cfg.token or ""
+            if #tok > 0 then
+                headers["Authorization"] = tok:find(" ") and tok or ("Bearer " .. tok)
+            end
+
+            sock, err = ws_connect(xz.cfg.url, {
+                headers = headers,
+                timeout = 15,
+            })
+            if sock or tostring(err):find("401") or retries >= 2 then
+                break
+            end
+            retries = retries + 1
+            if xz.sess_gen ~= my_gen then return end
+            copas.sleep(retries)
+        end
+
+        if xz.sess_gen ~= my_gen then
+            if sock then pcall(function() sock:close(1000) end) end
+            return
+        end
+
+        if not sock then
+            xz.state = "error"
+            xz.err = "连接失败: " .. tostring(err)
+            if not xz.reauth and tostring(err):find("401") then
+                xz.reauth = true
+                xz_ota()
+            end
+            return
+        end
+
+        xz.ws = sock
+        sock.timeout = 10
+        xz.last_rx = time()
+        xz_hello()
+        xz.state = "listening"
+        xz_audio_init(16000, 60)
+
+        -- 音频上行 & 打断协程（每 ~33ms 轮询一次 micpoll）
+        copas.addthread(function()
+            while not sock:isclosed() and xz.ws == sock do
+                copas.sleep(0.033)
+                if xz.abort_req then
+                    xz.abort_req = false
+                    xz_send_json({ type = "abort", reason = "touch" })
+                    xz_on_tts_stop(true)
+                end
+                if xz.state == "listening" then
+                    if xz.pending_resume then
+                        local buffered = wave and wave("L") or 0
+                        if buffered < 8000 then
+                            if micpoll then micpoll(1) end
+                            xz.pending_resume = false
+                        end
+                    else
+                        xz_mic_send(sock)
+                    end
+                end
+            end
+        end)
+
+        -- WebSocket 心跳协程
+        copas.addthread(function()
+            while not sock:isclosed() and xz.ws == sock do
+                copas.sleep(45)
+                if not sock:isclosed() and xz.ws == sock then
+                    sock:send_control("ping")
+                end
+            end
+        end)
+
+        -- 主接收循环
+        while not sock:isclosed() do
+            local frame, rerr = sock:receive()
+            if frame then
+                xz.last_rx = time()
+                if frame.op == "binary" then
+                    xz_on_audio(frame.data)
+                elseif frame.op == "text" then
+                    local msg = cjson_safe.decode(frame.data)
+                    if type(msg) == "table" then
+                        local mtype = msg.type
+                        if mtype == "hello" then
+                            xz.session_id = msg.session_id
+                            sock.timeout = 30
+                            -- 若服务端下行采样率/帧长不同（如 24kHz），同步更新解码器
+                            if type(msg.audio_params) == "table" and statctl then
+                                local sr = tonumber(msg.audio_params.sample_rate)
+                                local fd = tonumber(msg.audio_params.frame_duration)
+                                if sr and (sr == 16000 or sr == 24000 or sr == 48000 or sr == 8000 or sr == 12000) then
+                                    statctl("odrs", sr)
+                                end
+                                if fd and (fd == 5 or fd == 10 or fd == 20 or fd == 40 or fd == 60) then
+                                    statctl("oddm", fd)
+                                end
+                                statctl("orst", 1)
+                            end
+                            xz_listen_start()
+                        elseif mtype == "stt" then
+                            xz.thinking = true
+                            xz_ui_add("user", msg.text or "")
+                        elseif mtype == "tts" then
+                            if msg.state == "start" then
+                                xz.thinking = false
+                                xz.state = "speaking"
+                            elseif msg.state == "sentence_start" then
+                                xz_ui_add("ai", msg.text or "")
+                            elseif msg.state == "stop" then
+                                xz_on_tts_stop(false)
+                            end
+                        elseif mtype == "mcp" then
+                            xz_handle_mcp(msg)
+                        elseif mtype == "system" and msg.command == "reboot" then
+                            break
+                        end
+                    end
+                elseif frame.op == "close" then
+                    break
+                end
+            else
+                if rerr == "timeout" then
+                    if (time() - xz.last_rx) > 120 then break end
+                elseif rerr then
+                    break
+                end
+            end
+        end
+
+        xz_ws_cleanup()
+    end)
+end
+
+function xz_ws_cleanup()
+    if xz.ws then
+        pcall(function() xz.ws:close(1000) end)
+    end
+    xz.ws = nil
+    xz.session_id = nil
+    xz.thinking = false
+    if wave then wave("R") end
+    if micpoll then micpoll(1) end
+    xz.state = "ready"
+    xz_ui_add("sys", "-- 会话结束 --")
+end
+
+function xz_session_stop()
+    xz.sess_gen = (xz.sess_gen or 0) + 1
+    if xz.ws then
+        xz_ws_cleanup()
+    elseif xz.state == "connecting" then
+        xz.state = "ready"
+    end
+end
+
+-- 采集 Opus 帧并拆分 2 字节大端长度头后发送二进制帧
+function xz_mic_send(ws)
+    if not micpoll then return end
+    local raw = micpoll(3, 960, 3)
+    if type(raw) ~= "string" or #raw < 3 then return end
+    local pos = 1
+    local total = #raw
+    while pos + 1 <= total do
+        local flen = string.byte(raw, pos) * 256 + string.byte(raw, pos + 1)
+        if flen <= 0 or (pos + 1 + flen) > total then break end
+        ws:send(raw:sub(pos + 2, pos + 1 + flen), "binary")
+        pos = pos + 2 + flen
+    end
+end
+
+-- 下行 Opus 音频写入 wave 播放缓冲（带 2 字节大端长度头）
+function xz_on_audio(data)
+    if type(data) ~= "string" or #data == 0 or not wave then return end
+    xz.audio_n = xz.audio_n + #data
+    if (#data + 1024) < wave() then
+        local hdr = string.char((#data >> 8) & 255, #data & 255)
+        wave(hdr .. data, nil, nil, 3)
+    end
+end
+
+function xz_on_tts_stop(aborted)
+    if aborted and wave then wave("R") end
+    if micpoll then micpoll(1) end
+    if xz.ws and not xz.ws:isclosed() then
+        xz.state = "listening"
+        xz.pending_resume = true
+        xz_listen_start()
+    else
+        xz.state = "ready"
+    end
+end
+
+-- 可选：局域网 UDP 唤醒桥接监听（默认 wake_udp_port=0 不开启，不影响直连主流程）
+local function xz_wake_init()
+    local port = tonumber(xz.cfg.wake_udp_port) or 0
+    if port <= 0 or not net_bind or not copas then return end
+    local srv = net_bind("udp", nil, math.floor(port))
+    if not srv then return end
+    xz.wake_srv = srv
+    copas.addserver(srv, function(skt)
+        while true do
+            local data, ip, rport = copas.receivefrom(skt, 512, 10)
+            if type(data) == "string" and #data > 0 then
+                local msg = cjson_safe.decode(data)
+                if type(msg) == "table" then
+                    local expect_tok = xz.cfg.wake_token or ""
+                    local tok_ok = (#expect_tok == 0) or (msg.token == expect_tok)
+                    if tok_ok and msg.cmd == "wake" then
+                        if xz.state == "ready" or xz.state == "error" then
+                            xz_session_start()
+                        end
+                        copas.sendto(skt, '{"ok":true,"state":"' .. tostring(xz.state) .. '"}', ip, rport)
+                    elseif tok_ok and msg.cmd == "stop" then
+                        xz_session_stop()
+                        copas.sendto(skt, '{"ok":true,"state":"ready"}', ip, rport)
+                    end
+                end
+            end
+        end
+    end)
+end
+
+function xz_init()
+    xz_cfg_load()
+    if btnpcfg then btnpcfg(255, 0) end
+    xz_ui_init()
+    xz_wake_init()
+    xz_ota()
+end
+
+function xz_tick()
+    xz_http_poll()
+    if xz.state == "activate" then
+        xz_activate_poll()
+    end
+end
+
+function _init()
+    xz_init()
+end
+
+function _update()
+    -- 确认键（按键 1 或 4）：开始会话 / 打断播报
+    if btnp(1) or btnp(4) then
+        if xz.state == "ready" or xz.state == "error" then
+            xz_session_start()
+        elseif xz.state == "speaking" then
+            xz_abort()
+        end
+    end
+
+    -- 旋钮/方向键调音量（2/3 或 5/6）
+    if btnp(2) or btnp(3) then
+        xz_set_volume((xz.vol or 60) + (btnp(3) and 5 or -5))
+    end
+    if btnp(5) or btnp(6) then
+        xz_set_volume((xz.vol or 60) + (btnp(6) and 5 or -5))
+    end
+
+    -- 双击按键 0（0.4s 内）：结束会话并返回 BIOS
+    if btnp(0) then
+        if (time() - (xz.t0 or -10)) < 0.4 then
+            xz.t0 = -10
+            xz_session_stop()
+            if toidle then toidle() end
+        else
+            xz.t0 = time()
+        end
+    end
+
+    xz_tick()
+end
+
+function _draw()
+    xz_ui_draw()
+    copas.step()
+end
+
+function _idle_update()
+end
+
+function _idle_draw()
+end
