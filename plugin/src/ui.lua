@@ -172,40 +172,52 @@ function xzui_home()
     xzui_printc(xzui_trunc(xz.devid or "", 170, 8), 196, xzui.pal.dim, 8)
 end
 
--- 运行时配置模式页面：展示浏览器访问地址 + 局域网自动发现结果
+-- 运行时配置模式页面：展示浏览器访问地址 + 局域网自动发现结果 + 异常诊断信息
 function xzui_config()
     cls(xzui.pal.bg)
-    xzui_printc("插件配置模式", 18, xzui.pal.acnt, 16)
-    xzui_printc("浏览器打开以下地址", 42, xzui.pal.dim, 16)
+    xzui_printc("插件配置模式", 16, xzui.pal.acnt, 16)
 
-    local url = "http://" .. cfgweb.get_device_ip() .. ":" .. tostring(cfgweb.port)
-    rectfill(18, 64, 222, 92, xzui.pal.card)
-    rect(18, 64, 222, 92, xzui.pal.acnt)
-    xzui_printc(xzui_trunc(url, 196, 8), 74, xzui.pal.txt, 8)
+    local ip = cfgweb.get_device_ip()
+    if cfgweb.running then
+        xzui_printc((ip == "0.0.0.0") and "请先连接WiFi后访问" or "浏览器打开以下地址", 38, xzui.pal.dim, 16)
+        local url = "http://" .. ip .. ":" .. tostring(cfgweb.port or 8080)
+        rectfill(18, 58, 222, 84, xzui.pal.card)
+        rect(18, 58, 222, 84, xzui.pal.acnt)
+        xzui_printc(xzui_trunc(url, 196, 8), 67, xzui.pal.txt, 8)
+    else
+        rectfill(18, 42, 222, 84, xzui.pal.card)
+        rect(18, 42, 222, 84, xzui.pal.warn)
+        xzui_printc(xzui_trunc(cfgweb.status_msg or "配置服务未启动", 190, 16), 54, xzui.pal.warn, 16)
+    end
 
     -- 当前 MCP 配置摘要
     local cur = (xz.cfg and type(xz.cfg.mcp_url) == "string" and #xz.cfg.mcp_url > 0)
         and xz.cfg.mcp_url:gsub("^https?://", "")
         or "(未配置 MCP 地址)"
-    xzui_printc(xzui_trunc("当前:" .. cur, 196, 16), 102, xzui.pal.txt, 16)
+    xzui_printc(xzui_trunc("当前:" .. cur, 196, 16), 92, xzui.pal.txt, 16)
 
-    -- 局域网自动发现状态
+    -- 错误诊断优先显示（最多两行自动换行，便于实机定位问题）
     local hub = cfgweb.discovered and cfgweb.discovered[1] or nil
-    if cfgweb.scanning then
+    if type(cfgweb.last_error) == "string" and #cfgweb.last_error > 0 then
+        local elines = xzui_wrap(cfgweb.last_error, 196, 2, 16)
+        for i, ln in ipairs(elines) do
+            xzui_printc(ln, 116 + (i - 1) * 18, xzui.pal.warn, 16)
+        end
+    elseif cfgweb.scanning then
         local dots = string.rep(".", (math.floor(xzui.anim / 10) % 3) + 1)
-        xzui_printc("扫描局域网 Hub" .. dots, 130, xzui.pal.acnt, 16)
+        xzui_printc("扫描局域网 Hub" .. dots, 124, xzui.pal.acnt, 16)
     elseif hub then
-        rectfill(24, 126, 216, 166, xzui.pal.card)
-        xzui_printc(xzui_trunc("发现: " .. hub.name, 180, 16), 130, xzui.pal.acnt, 16)
-        xzui_printc(xzui_trunc(hub.host .. ":" .. tostring(hub.port), 180, 8), 152, xzui.pal.txt, 8)
+        rectfill(24, 118, 216, 160, xzui.pal.card)
+        xzui_printc(xzui_trunc("发现: " .. tostring(hub.name or "Hub"), 180, 16), 122, xzui.pal.acnt, 16)
+        xzui_printc(xzui_trunc(tostring(hub.host or "") .. ":" .. tostring(hub.port or 18765), 180, 8), 144, xzui.pal.txt, 8)
     else
-        xzui_printc(xzui_trunc(cfgweb.status_msg or "未发现局域网 Hub", 190, 16), 134, xzui.pal.dim, 16)
+        xzui_printc(xzui_trunc(cfgweb.status_msg or "未发现局域网 Hub", 190, 16), 126, xzui.pal.dim, 16)
     end
 
     if hub then
-        xzui_printc("确认:应用发现  返回:退出", 178, xzui.pal.txt, 16)
+        xzui_printc("确认:应用发现  返回:退出", 174, xzui.pal.txt, 16)
     else
-        xzui_printc("确认:重扫  返回:退出", 178, xzui.pal.dim, 16)
+        xzui_printc("确认:重扫  返回:退出", 174, xzui.pal.dim, 16)
     end
 end
 

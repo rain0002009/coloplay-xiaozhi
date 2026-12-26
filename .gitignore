@@ -8,6 +8,7 @@ tools/
 pc_agent/config.json
 pc_agent/*.log
 plugin/xiaozhi.cfg
+tests/xiaozhi.cfg
 plugin/src/config.local.lua
 
 # Python / OS / IDE

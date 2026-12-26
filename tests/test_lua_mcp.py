@@ -2,16 +2,23 @@
 
 from __future__ import annotations
 
+import json
 import os
+import socket
 import subprocess
+import sys
 import tempfile
 import unittest
+import urllib.request
 import zlib
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PLUGIN_DIR = REPO_ROOT / "plugin"
 TESTS_DIR = REPO_ROOT / "tests"
+sys.path.insert(0, str(REPO_ROOT / "pc_agent"))
+
+import mcp_hub as hub  # noqa: E402
 
 
 def find_colox_tool() -> Path | None:
@@ -132,6 +139,103 @@ class TestColoXCompileAndLuaRuntime(unittest.TestCase):
 
         output = "\n".join(lines)
         self.assertTrue(passed_marker, f"ColoX Lua VM 单元测试未通过:\n{output}")
+
+    def test_real_network_config_mode_e2e_in_colox_vm(self) -> None:
+        """真实 usemod('net') 端到端测试：进配置页 -> 真实 TCP HTTP 8080/临时端口 -> 真实 UDP 发现 -> POST 保存 -> 退出。"""
+        assert self.tool is not None
+
+        # 分配临时可用 TCP 端口供 ColoX 内置 Web 配置页使用
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            http_port = int(s.getsockname()[1])
+
+        # 启动真实 PC 端 UDP 自动发现应答器（临时 UDP 端口）
+        ctrl = hub.PowerController(dry_run=True, default_delay=5)
+        agg = hub.McpAggregator(power_controller=ctrl, builtin_power_enabled=True)
+        agg.refresh_tools()
+        responder = hub.LanDiscoveryResponder(
+            udp_port=0,
+            http_port=18765,
+            aggregator=agg,
+            lan_only=True,
+            advertise_host="192.168.50.10",
+        )
+        udp_port = responder.start()
+
+        env = os.environ.copy()
+        env["SDL_VIDEODRIVER"] = "dummy"
+        env["SDL_AUDIODRIVER"] = "dummy"
+
+        proc = subprocess.Popen(
+            [
+                str(self.tool),
+                "-d",
+                str(TESTS_DIR) + os.sep,
+                "-r",
+                "run_config_mode_e2e.clx",
+                "-a",
+                f"{http_port},{udp_port}",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+        )
+        lines: list[str] = []
+        all_passed = False
+        try:
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                stripped = line.rstrip("\r\n")
+                lines.append(stripped)
+                if "E2E_CONFIG_FAIL" in stripped or "E2E_TIMEOUT" in stripped:
+                    break
+                if f"E2E_CONFIG_READY port={http_port}" in stripped:
+                    # 1. 真实浏览器访问 GET / 获取中文配置页
+                    with urllib.request.urlopen(f"http://127.0.0.1:{http_port}/", timeout=5) as r:
+                        html = r.read().decode("utf-8")
+                        self.assertEqual(r.status, 200)
+                        self.assertIn("COLO PLAY 小智 MCP 配置", html)
+
+                    # 2. 真实请求 GET /api/discover，验证 ColoX VM 通过真实 UDP 发现了我们的应答器
+                    with urllib.request.urlopen(f"http://127.0.0.1:{http_port}/api/discover", timeout=5) as r:
+                        disc = json.loads(r.read().decode("utf-8"))
+                        self.assertTrue(disc["ok"])
+                        self.assertGreaterEqual(len(disc["hubs"]), 1, f"未通过真实 UDP 发现 Hub: {disc}")
+                        self.assertEqual(disc["hubs"][0]["mcp_url"], "http://192.168.50.10:18765/mcp")
+
+                    # 3. 真实 POST /api/save 保存配置到 xz.cfg，触发 VM 校验并退出配置页
+                    save_req = urllib.request.Request(
+                        f"http://127.0.0.1:{http_port}/api/save",
+                        data=json.dumps(
+                            {"mcp_url": "http://192.168.50.10:18765/mcp", "mcp_token": "e2e_token_123"}
+                        ).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(save_req, timeout=5) as r:
+                        saved = json.loads(r.read().decode("utf-8"))
+                        self.assertTrue(saved["ok"])
+                if "E2E_CONFIG_ALL_PASSED" in stripped:
+                    all_passed = True
+                    break
+        finally:
+            if proc.stdout is not None:
+                proc.stdout.close()
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+            responder.stop()
+            agg.close()
+            for cleanup in (TESTS_DIR / "run_config_mode_e2e.clx.rom", TESTS_DIR / "xiaozhi.cfg"):
+                if cleanup.exists():
+                    cleanup.unlink()
+
+        self.assertTrue(all_passed, f"真实网络配置页端到端测试失败:\n" + "\n".join(lines))
 
 
 if __name__ == "__main__":

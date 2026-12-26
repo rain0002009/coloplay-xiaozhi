@@ -1,11 +1,11 @@
 -------------------------------------------------------------------------------
 -- config_web.lua — 插件内置运行时 Web 配置页 + 局域网 UDP 自动发现
 --
--- 背景：
---   实查 ColoX 文档与 Colo Play Desktop 桌面端确认，官方未向第三方 .rom 开放自定义
---   桌面端配置表单。因此本模块在设备端内置极简 HTTP 配置服务器（仅在用户主动切入
---   “配置模式”时监听，退出即关闭），手机或电脑浏览器访问 http://<设备IP>:8080 即可
---   可视化填写 MCP 地址、Token、自定义小智 OTA/WS 地址并保存到 xiaozhi.cfg 即时生效。
+-- 说明：
+--   - 仅在用户主动切入“配置模式”时监听 TCP 配置端口（退出即关闭）
+--   - 严格遵循 ColoX C 层 net_bind("tcp", "0.0.0.0", port) 与 net_bind("mcast", "0.0.0.0", 0)
+--     签名（避免传入 nil 触发 bad argument #2 to 'net_bind'）
+--   - 全链路 pcall 容错保护，并将任何异常摘要记录在 cfgweb.last_error 供圆屏展示
 -------------------------------------------------------------------------------
 
 cfgweb = {
@@ -15,6 +15,7 @@ cfgweb = {
     discovered = {}, -- { {name=, host=, port=, mcp_url=, tools_count=} }
     scanning = false,
     status_msg = "",
+    last_error = nil,
     on_save = nil,
 }
 
@@ -51,20 +52,24 @@ function cfgweb.parse_form(body)
     return out
 end
 
--- 获取设备局域网 IP（用于屏幕展示 http://<ip>:8080 与子网广播地址计算）
+-- 安全获取设备局域网 IP（pcall 保护，处理 nil / 0.0.0.0）
 function cfgweb.get_device_ip()
-    local ip = svcget and svcget("$wifi.ip") or nil
-    if type(ip) == "string" and #ip >= 7 and ip ~= "0.0.0.0" then
-        return ip
+    if svcget then
+        local ok, ip = pcall(svcget, "$wifi.ip")
+        if ok and type(ip) == "string" and #ip >= 7 and ip ~= "0.0.0.0" then
+            return ip
+        end
     end
-    return "127.0.0.1"
+    return "0.0.0.0"
 end
 
 -- 局域网 UDP 自动发现电脑端 MCP Hub（仅发现地址与工具数，不传输密钥）
+-- 使用 net_bind("mcast", "0.0.0.0", 0) 而非 net_connect，以便接收来自任意电脑 IP 的单播回包
 function cfgweb.discover_lan(port, wait_sec)
     port = tonumber(port) or (xz and xz.cfg and tonumber(xz.cfg.discover_udp_port)) or 18767
     wait_sec = tonumber(wait_sec) or 0.7
-    if port <= 0 or not net_connect then
+    if port <= 0 or not net_bind then
+        cfgweb.status_msg = "自动发现未启用"
         return {}
     end
 
@@ -73,28 +78,28 @@ function cfgweb.discover_lan(port, wait_sec)
     local seen = {}
     local probe = '{"type":"coloplay_mcp_discover","v":1}'
 
-    -- 优先用 mcast 套接字（ColoX 文档确认 IPv4 下自动设置 SO_BROADCAST）
     local targets = { "255.255.255.255" }
     local my_ip = cfgweb.get_device_ip()
     local a, b, c = my_ip:match("^(%d+)%.(%d+)%.(%d+)%.%d+$")
-    if a and my_ip ~= "127.0.0.1" then
+    if a and my_ip ~= "0.0.0.0" and my_ip ~= "127.0.0.1" then
         targets[#targets + 1] = a .. "." .. b .. "." .. c .. ".255"
     else
         targets[#targets + 1] = "127.0.0.1"
     end
 
-    local sock = net_connect("mcast", targets[1], port, 1)
-    if not sock then
-        sock = net_connect("udp", targets[1], port)
+    local ok_bind, sock, berr = pcall(net_bind, "mcast", "0.0.0.0", 0)
+    if not ok_bind or not sock then
+        ok_bind, sock, berr = pcall(net_bind, "udp", "0.0.0.0", 0)
     end
-    if sock then
+
+    if ok_bind and sock then
         for _, dst in ipairs(targets) do
             pcall(function() sock:sendto(probe, dst, port) end)
         end
         local deadline = time() + wait_sec
         while time() < deadline do
-            local data, ip = sock:recvfrom(1024)
-            if type(data) == "string" and #data > 0 then
+            local rok, data, ip = pcall(function() return sock:recvfrom(1024) end)
+            if rok and type(data) == "string" and #data > 0 then
                 local obj = cjson_safe.decode(data)
                 if type(obj) == "table" and obj.type == "coloplay_mcp_announce" and type(obj.mcp_url) == "string" then
                     if not seen[obj.mcp_url] then
@@ -110,20 +115,25 @@ function cfgweb.discover_lan(port, wait_sec)
                 end
             else
                 if copas and copas.sleep then
-                    copas.sleep(0.05)
+                    pcall(copas.sleep, 0.05)
                 else
                     break
                 end
             end
         end
         pcall(function() sock:close() end)
+    else
+        cfgweb.status_msg = "UDP发现不可用"
+        if not cfgweb.last_error then
+            cfgweb.last_error = "UDP发现失败: " .. tostring(berr or sock)
+        end
     end
 
     cfgweb.discovered = found
     cfgweb.scanning = false
     if #found > 0 then
         cfgweb.status_msg = "发现 " .. tostring(#found) .. " 个 MCP Hub"
-    else
+    elseif cfgweb.status_msg == "" or cfgweb.status_msg == "请在浏览器打开配置" then
         cfgweb.status_msg = "未发现局域网 Hub"
     end
     return found
@@ -141,7 +151,6 @@ function cfgweb.apply_updates(cfg, fields, save_fn)
     if fields.mcp_url ~= nil then
         cfg.mcp_url = trim(tostring(fields.mcp_url))
     end
-    -- 密钥留空时不清空已有密钥；传 clear_token="1" 或 true 可显式清空
     if fields.clear_token == "1" or fields.clear_token == true then
         cfg.mcp_token = ""
     elseif fields.mcp_token ~= nil then
@@ -300,7 +309,7 @@ function cfgweb.handle_http_request(method, path, body, ctx)
         local ok, ota_changed = cfgweb.apply_updates(cfg, fields, save_fn)
         if ok then
             cfgweb.status_msg = "配置已保存生效"
-            if on_save then on_save(ota_changed) end
+            if on_save then pcall(on_save, ota_changed) end
         end
         if path == "/api/save" then
             return http_response(200, "OK", "application/json; charset=utf-8", cjson.encode({
@@ -314,39 +323,26 @@ function cfgweb.handle_http_request(method, path, body, ctx)
     return http_response(404, "Not Found", "application/json; charset=utf-8", '{"ok":false,"error":"not found"}')
 end
 
--- 启动内置 Web 配置服务器（仅在进入配置模式时调用）
-function cfgweb.start(on_save)
-    if cfgweb.running then return true end
-    if not net_bind or not copas then
-        cfgweb.status_msg = "当前环境无网络模块"
-        return false
-    end
+-- 尝试绑定 TCP 监听端口（严格使用 ColoX C 层支持的两参/三参签名，全 pcall 保护）
+local function try_bind_tcp(port)
+    local ok, srv, err = pcall(net_bind, "tcp", "0.0.0.0", port)
+    if ok and srv then return srv, nil end
+    local ok2, srv2, err2 = pcall(net_bind, "tcp", port)
+    if ok2 and srv2 then return srv2, nil end
+    return nil, tostring(err or err2 or (not ok and srv) or "bind failed")
+end
 
-    cfgweb.on_save = on_save
-    local base_port = (xz and xz.cfg and tonumber(xz.cfg.config_http_port)) or 8080
-    local srv = net_bind("tcp", nil, base_port)
-    local used_port = base_port
-    if not srv then
-        used_port = base_port + 1
-        srv = net_bind("tcp", nil, used_port)
-    end
-    if not srv then
-        cfgweb.status_msg = "配置端口绑定失败"
-        return false
-    end
-
-    cfgweb.server = srv
-    cfgweb.port = used_port
-    cfgweb.running = true
-    cfgweb.status_msg = "请在浏览器打开配置"
-
-    copas.addserver(srv, function(client)
+-- 处理单个浏览器 HTTP 连接（全 pcall 保护，浏览器预连接空断不会影响服务）
+local function handle_tcp_client(client)
+    local ok, err = pcall(function()
         local req_line = copas.receive(client, "*l", nil, 5)
-        if not req_line then
-            pcall(function() client:close() end)
+        if type(req_line) ~= "string" or #req_line == 0 then
             return
         end
         local method, path = req_line:match("^(%u+)%s+([^%s]+)")
+        if not method or not path then
+            return
+        end
         local cl = 0
         while true do
             local line = copas.receive(client, "*l", nil, 5)
@@ -363,23 +359,78 @@ function cfgweb.start(on_save)
         end
         local raw_resp = cfgweb.handle_http_request(method, path, body, { cfg = xz.cfg })
         copas.send(client, raw_resp, 1, #raw_resp, 5)
-        pcall(function() client:close() end)
     end)
+    if not ok then
+        cfgweb.last_error = "HTTP处理异常: " .. tostring(err)
+    end
+    pcall(function() client:close() end)
+end
 
-    -- 进入配置页时自动扫描一次局域网 MCP Hub
-    copas.addthread(function()
-        cfgweb.discover_lan(xz.cfg.discover_udp_port, 0.7)
+-- 启动内置 Web 配置服务器（仅在进入配置模式时调用，失败时不崩溃并将错误展示到圆屏）
+function cfgweb.start(on_save)
+    if cfgweb.running then return true end
+    cfgweb.last_error = nil
+    cfgweb.on_save = on_save
+
+    if not net_bind or not copas then
+        cfgweb.status_msg = "网络模块不可用"
+        cfgweb.last_error = "缺少 net_bind 或 copas"
+        return false
+    end
+
+    local base_port = (xz and xz.cfg and tonumber(xz.cfg.config_http_port)) or 8080
+    local candidates = { base_port, base_port + 1, 18080 }
+    local srv, last_err = nil, nil
+    local used_port = base_port
+    for _, p in ipairs(candidates) do
+        srv, last_err = try_bind_tcp(p)
+        if srv then
+            used_port = p
+            break
+        end
+    end
+
+    if not srv then
+        cfgweb.status_msg = "配置服务启动失败"
+        cfgweb.last_error = "TCP监听失败: " .. tostring(last_err)
+        return false
+    end
+
+    local add_ok, add_err = pcall(copas.addserver, srv, handle_tcp_client)
+    if not add_ok then
+        pcall(function() srv:close() end)
+        cfgweb.status_msg = "配置服务注册失败"
+        cfgweb.last_error = "addserver: " .. tostring(add_err)
+        return false
+    end
+
+    cfgweb.server = srv
+    cfgweb.port = used_port
+    cfgweb.running = true
+    cfgweb.status_msg = "请在浏览器打开配置"
+
+    -- 进入配置页时在独立协程中自动扫描一次局域网 MCP Hub（全 pcall 保护）
+    pcall(copas.addthread, function()
+        local dok, derr = pcall(cfgweb.discover_lan, xz.cfg.discover_udp_port, 0.7)
+        if not dok then
+            cfgweb.scanning = false
+            cfgweb.last_error = "自动发现异常: " .. tostring(derr)
+        end
     end)
     return true
 end
 
 function cfgweb.stop()
-    if not cfgweb.running then return end
-    if cfgweb.server and copas and copas.removeserver then
-        pcall(function() copas.removeserver(cfgweb.server) end)
-    elseif cfgweb.server then
-        pcall(function() cfgweb.server:close() end)
-    end
+    if not cfgweb.running and not cfgweb.server then return end
+    local srv = cfgweb.server
     cfgweb.server = nil
     cfgweb.running = false
+    cfgweb.scanning = false
+    if srv then
+        if copas and copas.removeserver then
+            pcall(copas.removeserver, srv)
+        else
+            pcall(function() srv:close() end)
+        end
+    end
 end

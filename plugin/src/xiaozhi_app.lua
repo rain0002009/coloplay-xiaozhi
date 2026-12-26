@@ -370,24 +370,29 @@ local function xz_handle_mcp(msg)
     })
 end
 
--- 进入运行时配置模式（启动内置 Web 配置页 + 局域网自动发现）
+-- 进入运行时配置模式（全 pcall 保护，任何网络限制绝不导致插件崩溃）
 function xz_config_enter()
     if xz.state == "config" then return end
-    xz_session_stop()
+    pcall(xz_session_stop)
     xz.prev_state = (xz.state == "error") and "error" or "ready"
     xz.ota_dirty = false
     xz.state = "config"
-    cfgweb.start(function(ota_changed)
+    local ok, err = pcall(cfgweb.start, function(ota_changed)
         if ota_changed then
             xz.ota_dirty = true
         end
     end)
+    if not ok then
+        cfgweb.running = false
+        cfgweb.status_msg = "配置页启动异常"
+        cfgweb.last_error = tostring(err)
+    end
 end
 
--- 退出配置模式（关闭 TCP 8080 监听，若改动了 OTA/WS 则自动刷新）
+-- 退出配置模式（关闭 TCP 配置端口监听，若改动了 OTA/WS 则自动刷新）
 function xz_config_exit()
     if xz.state ~= "config" then return end
-    cfgweb.stop()
+    pcall(cfgweb.stop)
     if xz.ota_dirty then
         xz.ota_dirty = false
         xz_ota()
@@ -613,10 +618,10 @@ end
 local function xz_wake_init()
     local port = tonumber(xz.cfg.wake_udp_port) or 0
     if port <= 0 or not net_bind or not copas then return end
-    local srv = net_bind("udp", nil, math.floor(port))
-    if not srv then return end
+    local ok, srv = pcall(net_bind, "udp", "0.0.0.0", math.floor(port))
+    if not ok or not srv then return end
     xz.wake_srv = srv
-    copas.addserver(srv, function(skt)
+    pcall(copas.addserver, srv, function(skt)
         while true do
             local data, ip, rport = copas.receivefrom(skt, 512, 10)
             if type(data) == "string" and #data > 0 then
@@ -664,14 +669,25 @@ local function xz_handle_config_input()
         return
     end
     if btnp(1) or btnp(4) then
-        local hub = cfgweb.discovered and cfgweb.discovered[1] or nil
-        if hub and hub.mcp_url and hub.mcp_url ~= xz.cfg.mcp_url then
-            cfgweb.apply_updates(xz.cfg, { mcp_url = hub.mcp_url }, xz_cfg_save)
-            cfgweb.status_msg = "已填入发现的 MCP 地址"
-        elseif not cfgweb.scanning and copas and copas.addthread then
-            copas.addthread(function()
-                cfgweb.discover_lan(xz.cfg.discover_udp_port, 0.7)
-            end)
+        local ok, err = pcall(function()
+            local hub = cfgweb.discovered and cfgweb.discovered[1] or nil
+            if hub and hub.mcp_url and hub.mcp_url ~= xz.cfg.mcp_url then
+                cfgweb.apply_updates(xz.cfg, { mcp_url = hub.mcp_url }, xz_cfg_save)
+                cfgweb.status_msg = "已填入发现的 MCP 地址"
+                cfgweb.last_error = nil
+            elseif not cfgweb.scanning and copas and copas.addthread then
+                cfgweb.last_error = nil
+                copas.addthread(function()
+                    local dok, derr = pcall(cfgweb.discover_lan, xz.cfg.discover_udp_port, 0.7)
+                    if not dok then
+                        cfgweb.scanning = false
+                        cfgweb.last_error = "扫描异常: " .. tostring(derr)
+                    end
+                end)
+            end
+        end)
+        if not ok then
+            cfgweb.last_error = "操作异常: " .. tostring(err)
         end
     end
 end
@@ -723,8 +739,13 @@ function _update()
 end
 
 function _draw()
-    xz_ui_draw()
-    copas.step()
+    local dok, derr = pcall(xz_ui_draw)
+    if not dok then
+        cls(0)
+        print("UI ERR:", 16, 80, 8, 0, 16)
+        print(tostring(derr), 16, 104, 7, 0, 8)
+    end
+    pcall(copas.step)
 end
 
 -- 同时对接 ColoX 原生设备端配置界面回调（若 BIOS 调起则复用内置 Web 配置页）
@@ -736,8 +757,13 @@ function _cfg_update()
 end
 
 function _cfg_draw()
-    xzui_config()
-    copas.step()
+    local dok, derr = pcall(xzui_config)
+    if not dok then
+        cls(0)
+        print("CFG ERR:", 16, 80, 8, 0, 16)
+        print(tostring(derr), 16, 104, 7, 0, 8)
+    end
+    pcall(copas.step)
 end
 
 function _idle_update()

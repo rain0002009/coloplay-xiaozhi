@@ -1,0 +1,69 @@
+coloX-4
+version 14
+name:cfg_e2e_test
+author:coloplay-xiaozhi
+desc:Real-network ColoX VM end-to-end test for config mode (TCP Web server + UDP discovery + UI draw)
+
+__lua__
+
+usemod('net')
+usemod('mic')
+
+#include ../plugin/lib/colox_net.lua
+#include ../plugin/lib/colox_ws.lua
+#include ../plugin/src/config.lua
+#include ../plugin/src/lan_http.lua
+#include ../plugin/src/mcp_client.lua
+#include ../plugin/src/mcp.lua
+#include ../plugin/src/config_web.lua
+#include ../plugin/src/ui.lua
+#include ../plugin/src/xiaozhi_app.lua
+
+-- 由外部测试通过 -a "<http_port>,<udp_port>" 注入临时端口，避免占用 8080/18767
+local orig_init = _init
+local orig_update = _update
+local orig_draw = _draw
+local frame = 0
+local saved_seen = false
+local done_emitted = false
+
+function _init()
+    orig_init()
+    local arg = stat and stat(6) or ""
+    local hp, up = tostring(arg):match("^(%d+),(%d+)$")
+    xz.cfg.config_http_port = tonumber(hp) or 18880
+    xz.cfg.discover_udp_port = tonumber(up) or 18881
+    xz.state = "ready"
+
+    -- 模拟首页按左键进入配置页
+    xz_config_enter()
+    if cfgweb.running and cfgweb.last_error == nil then
+        printh("E2E_CONFIG_READY port=" .. tostring(cfgweb.port))
+    else
+        printh("E2E_CONFIG_FAIL err=" .. tostring(cfgweb.last_error or cfgweb.status_msg))
+    end
+end
+
+function _update()
+    frame = frame + 1
+    orig_update()
+    if not saved_seen and xz.cfg.mcp_url == "http://192.168.50.10:18765/mcp" then
+        saved_seen = true
+        printh("E2E_SAVE_VERIFIED discovered=" .. tostring(#(cfgweb.discovered or {})))
+        xz_config_exit()
+        if not cfgweb.running and xz.state == "ready" then
+            printh("E2E_EXIT_OK")
+        else
+            printh("E2E_EXIT_FAIL running=" .. tostring(cfgweb.running) .. " state=" .. tostring(xz.state))
+        end
+        done_emitted = true
+        printh("E2E_CONFIG_ALL_PASSED")
+    end
+end
+
+function _draw()
+    orig_draw()
+    if frame == 150 and not done_emitted then
+        printh("E2E_TIMEOUT discovered=" .. tostring(#(cfgweb.discovered or {})) .. " err=" .. tostring(cfgweb.last_error))
+    end
+end
