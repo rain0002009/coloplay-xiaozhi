@@ -31,6 +31,12 @@ from typing import Any, Callable, Optional
 
 LOG = logging.getLogger("coloplay_script_tools")
 
+RUNNERS_DIR = (Path(__file__).resolve().parent / "runners").resolve()
+PY_RUNNER_SCRIPT = RUNNERS_DIR / "py_runner.py"
+NODE_RUNNER_SCRIPT = RUNNERS_DIR / "node_runner.js"
+GO_HELPER_TEMPLATE = RUNNERS_DIR / "go_helper.go"
+GO_RUNNER_VERSION = "v1"
+
 TOOL_NAME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9_-]{0,63}$")
 DEFAULT_TIMEOUT = 15
 MIN_TIMEOUT = 1
@@ -57,61 +63,83 @@ LANGUAGE_FILENAMES = {
 }
 
 STARTER_TEMPLATES: dict[str, str] = {
-    "py": """#!/usr/bin/env python3
-import json
-import sys
-
-
-def main():
-    # 从 stdin 读取标准输入: {"tool": "<name>", "arguments": {...}}
-    raw = sys.stdin.read().strip()
-    payload = json.loads(raw) if raw else {}
-    args = payload.get("arguments") or {}
-
+    "py": """def run(args, ctx):
     target = args.get("target", "世界")
-    print(f"你好，{target}！这是来自 Python MCP 脚本的回复。")
-
-
-if __name__ == "__main__":
-    main()
+    return f"你好，{target}！这是来自 Python MCP 脚本的回复。"
 """,
-    "node": """// 从 stdin 读取标准输入: {"tool": "<name>", "arguments": {...}}
-const fs = require("fs");
-
-const raw = fs.readFileSync(0, "utf8").trim();
-const payload = raw ? JSON.parse(raw) : {};
-const args = payload.arguments || {};
-
-const target = args.target || "世界";
-console.log(`你好，${target}！这是来自 Node.js MCP 脚本的回复。`);
+    "node": """module.exports = async (args, ctx) => {
+  const target = args.target || "世界";
+  return `你好，${target}！这是来自 Node.js MCP 脚本的回复。`;
+};
 """,
     "go": """package main
 
-import (
-\t"encoding/json"
-\t"fmt"
-\t"io"
-\t"os"
-)
+import "fmt"
 
-type InputPayload struct {
-\tTool      string                 `json:"tool"`
-\tArguments map[string]interface{} `json:"arguments"`
-}
-
-func main() {
-\traw, _ := io.ReadAll(os.Stdin)
-\tvar payload InputPayload
-\t_ = json.Unmarshal(raw, &payload)
-
-\ttarget := "世界"
-\tif v, ok := payload.Arguments["target"].(string); ok && v != "" {
-\t\ttarget = v
-\t}
-\tfmt.Printf("你好，%s！这是来自 Go MCP 脚本的回复。\\n", target)
+func Run(args Args, ctx Context) (any, error) {
+\ttarget := args.String("target", "世界")
+\treturn fmt.Sprintf("你好，%s！这是来自 Go MCP 脚本的回复。", target), nil
 }
 """,
 }
+
+_GO_STRING_OR_COMMENT_RE = re.compile(
+    r'`[^`]*`|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|//[^\n]*|/\*[\s\S]*?\*/'
+)
+
+
+def _strip_go_comments(code: str) -> str:
+    """移除 Go 源码中的注释（保留字符串字面量），便于准确探测 main()/Run() 签名。"""
+    def _repl(match: re.Match[str]) -> str:
+        text = match.group(0)
+        if text.startswith("//") or text.startswith("/*"):
+            return " "
+        return text
+
+    return _GO_STRING_OR_COMMENT_RE.sub(_repl, code)
+
+
+def _prepare_go_build_files(code: str) -> dict[str, str]:
+    """根据 Go 用户源码自动选择 Runner 注入模式或 100% 兼容传统 main() 模式。"""
+    stripped = _strip_go_comments(code)
+    files: dict[str, str] = {"main.go": code}
+    has_main = bool(re.search(r"\bfunc\s+main\s*\(", stripped))
+
+    helper_src = GO_HELPER_TEMPLATE.read_text(encoding="utf-8") if GO_HELPER_TEMPLATE.is_file() else ""
+
+    if has_main:
+        # 传统 main() 模式：仅当用户主动引用 Args/Context/MCP 且未自行声明时才注入辅助文件，避免任何命名冲突
+        uses_helper = bool(re.search(r"\b(Args|Context|MCP)\b", stripped))
+        declares_own = bool(re.search(r"\btype\s+(Args|Context)\b|\bvar\s+MCP\b", stripped))
+        if helper_src and uses_helper and not declares_own:
+            files["mcp_helper_gen.go"] = helper_src
+        return files
+
+    # 极简 Runner 模式：自动注入 go_helper.go 与适配用户 Run 签名的 main()
+    if helper_src:
+        files["mcp_helper_gen.go"] = helper_src
+
+    run_call = "Run(args)"
+    m_run = re.search(r"\bfunc\s+Run\s*\(([^)]*)\)", stripped)
+    if m_run:
+        params_str = m_run.group(1).strip()
+        if not params_str:
+            run_call = "Run()"
+        elif "," in params_str:
+            run_call = "Run(args, ctx)"
+        else:
+            run_call = "Run(args)"
+
+    files["mcp_main_gen.go"] = (
+        "package main\n\n"
+        "func main() {\n"
+        "\targs, ctx := mcpReadInput()\n"
+        "\t_, _ = args, ctx\n"
+        f"\tres, err := {run_call}\n"
+        "\tmcpWriteOutput(res, err)\n"
+        "}\n"
+    )
+    return files
 
 
 def normalize_language(lang: Any) -> Optional[str]:
@@ -479,8 +507,14 @@ class ScriptToolManager:
                     pass
 
     def _compile_go_cached(self, tool_name: str, code: str, go_exe: str, timeout: int) -> tuple[Optional[Path], bool, Optional[str]]:
-        """按源码 SHA-256 编译并缓存 Go 可执行文件；命中缓存时直接复用。"""
-        digest = hashlib.sha256(code.encode("utf-8")).hexdigest()[:16]
+        """按源码 + Runner 版本 SHA-256 编译并缓存 Go 可执行文件；命中缓存时直接复用。"""
+        build_files = _prepare_go_build_files(code)
+        hasher = hashlib.sha256()
+        hasher.update(GO_RUNNER_VERSION.encode("utf-8"))
+        for fname in sorted(build_files.keys()):
+            hasher.update(b"\x00" + fname.encode("utf-8") + b"\x00")
+            hasher.update(build_files[fname].encode("utf-8"))
+        digest = hasher.hexdigest()[:16]
         ext = ".exe" if platform.system() == "Windows" else ""
         safe_prefix = re.sub(r"[^a-zA-Z0-9_-]", "_", tool_name)
         bin_path = self.cache_dir / f"{safe_prefix}_{digest}{ext}"
@@ -492,7 +526,8 @@ class ScriptToolManager:
         with tempfile.TemporaryDirectory(prefix="coloplay_gobuild_") as build_dir:
             bdir = Path(build_dir)
             (bdir / "go.mod").write_text("module coloplay_tool\n\ngo 1.21\n", encoding="utf-8")
-            (bdir / "main.go").write_text(code, encoding="utf-8")
+            for fname, content in build_files.items():
+                (bdir / fname).write_text(content, encoding="utf-8")
             tmp_out = self.cache_dir / f".tmp_{safe_prefix}_{digest}_{os.getpid()}{ext}"
             try:
                 proc = subprocess.run(
@@ -576,6 +611,11 @@ class ScriptToolManager:
         if norm_lang == "py":
             env["PYTHONIOENCODING"] = "utf-8"
             env["PYTHONUTF8"] = "1"
+            old_pypath = env.get("PYTHONPATH", "")
+            env["PYTHONPATH"] = f"{RUNNERS_DIR}{os.pathsep}{old_pypath}" if old_pypath else str(RUNNERS_DIR)
+        elif norm_lang == "node":
+            old_nodepath = env.get("NODE_PATH", "")
+            env["NODE_PATH"] = f"{RUNNERS_DIR}{os.pathsep}{old_nodepath}" if old_nodepath else str(RUNNERS_DIR)
 
         compiled_cached = False
         tmp_dir_obj: Optional[tempfile.TemporaryDirectory[str]] = None
@@ -600,7 +640,12 @@ class ScriptToolManager:
                 tmp_dir_obj = tempfile.TemporaryDirectory(prefix="coloplay_script_")
                 script_file = Path(tmp_dir_obj.name) / LANGUAGE_FILENAMES[norm_lang]
                 script_file.write_text(code, encoding="utf-8")
-                cmd = [str(rt["executable"]), str(script_file)]
+                if norm_lang == "py" and PY_RUNNER_SCRIPT.is_file():
+                    cmd = [str(rt["executable"]), str(PY_RUNNER_SCRIPT), str(script_file)]
+                elif norm_lang == "node" and NODE_RUNNER_SCRIPT.is_file():
+                    cmd = [str(rt["executable"]), str(NODE_RUNNER_SCRIPT), str(script_file)]
+                else:
+                    cmd = [str(rt["executable"]), str(script_file)]
                 run_cwd = str(cwd) if cwd and cwd.is_dir() else tmp_dir_obj.name
 
             creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)

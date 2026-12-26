@@ -27,6 +27,12 @@ coloplay-xiaozhi/
 ├── pc_agent/
 │   ├── mcp_hub.py                 # 零依赖标准 MCP Streamable HTTP Hub（聚合脚本工具 + 外部 stdio/http MCP）
 │   ├── script_tools.py            # 自定义脚本 MCP 工具引擎（Python/Go/Node.js、Go SHA-256 编译缓存、超时进程树强杀）
+│   ├── runners/                   # 三语言内置轻量 Runner / Helper（3 行代码写完 MCP，100% 兼容传统 stdin/stdout）
+│   │   ├── py_runner.py           # Python Runner（支持 def run(args[, ctx]) 与异步函数）
+│   │   ├── mcp_helper.py          # Python 辅助模块（自动加入 PYTHONPATH）
+│   │   ├── node_runner.js         # Node.js Runner（支持 CJS / ESM / async 与 globalThis.mcp）
+│   │   ├── mcp_helper.js          # Node.js 辅助模块（自动加入 NODE_PATH）
+│   │   └── go_helper.go           # Go Runner 辅助代码（Args/Context/MCP，编译期注入且共享 SHA-256 缓存）
 │   ├── studio/                    # 零依赖中文可视化 MCP 脚本工作台 Web UI（仅 127.0.0.1 访问）
 │   │   ├── index.html             # 脚本工作台 + MCP 编写教程单页
 │   │   ├── style.css
@@ -117,12 +123,13 @@ http://127.0.0.1:18765/tutorial  # 手把手 MCP 编写教程（Python / Go / No
 2. **VS Code 同款 Monaco Editor（离线本地托管）**：
    - 支持 **Python / Go / JavaScript / JSON** 语法高亮、行号、自动缩进/括号补全、`Ctrl+S` 快捷保存；静态资源全部离线托管在 `pc_agent/studio/vendor/monaco/`，断网也能秒开（如加载异常自动降级到轻量文本框不卡死）。
    - 默认提供的 `shutdown_pc`、`cancel_shutdown`、`get_pc_status` 与 `get_local_time` 均为普通可编辑脚本，存放在 `pc_agent/custom_tools/` 下，用户可在左侧栏自由点开修改、停用或彻底删除（删除后重启服务不会复活）。
-3. **手把手「MCP 编写教程」页**：
-   - 点击顶部导航 **「MCP 编写教程」** 可查看语音调用全链路图、4 步创建指南、stdin/stdout 与环境变量速查表（`MCP_TOOL_NAME`、`MCP_ARGS_JSON`、`MCP_DRY_RUN`、`MCP_DEFAULT_DELAY`），以及 3 个零依赖递进式实战示例（支持 **Python / Go / Node.js** 切换、**一键复制**、**一键导入到工作台新建**）。
-4. **统一脚本输入输出协议 & 一键试运行热发布**：
-   - 每次调用都会向子进程 `stdin` 写入 UTF-8 JSON `{"tool": "<name>", "arguments": {...}}`，同时注入环境变量 `MCP_TOOL_NAME`、`MCP_ARGS_JSON`、`MCP_DRY_RUN`、`MCP_DEFAULT_DELAY`。
-   - 脚本打印到 `stdout` 的文本会直接作为标准 MCP `tools/call` 结果返回给小智；非零退出码则返回 `isError: true` 与 `stderr` 诊断。
-   - **Go 脚本性能加速**：自动按源码 SHA-256 编译并缓存可执行文件到 `pc_agent/custom_tools/.cache/go_bins/`，首次编译后小智语音调用毫秒级响应；源码修改自动重新编译。
+3. **内置三语言轻量 Runner / Helper（3–10 行写完 MCP，100% 兼容老脚本）**：
+   - **Python**：只需写 `def run(args)` 或 `def run(args, ctx):`（支持 `async`、`dict`/`list` 自动转中文 JSON、可导入 `mcp_helper`）。
+   - **Node.js**：只需写 `module.exports = async (args, ctx) => ...`（同时支持同步、`exports.run`、ESM `export default` 及全局 `mcp` / `require("mcp_helper")`）。
+   - **Go**：只需写 `package main` + `func Run(args Args, ctx Context) (any, error)`，免写 `func main()`、`os.Stdin` 与 `json.Unmarshal`，提供 `args.String/Int/Float/Bool/Bind` 与自动 SHA-256 二进制缓存。
+   - **向后兼容**：传统顶层读 `stdin` JSON / 打印 `stdout`（或 Go 自写 `func main()`）的老脚本零改动继续运行。
+4. **手把手「MCP 编写教程」页 & 一键试运行热发布**：
+   - 点击顶部导航 **「MCP 编写教程」** 可查看三语言 3 行速览、API 速查表、3 个极简 Runner 实战示例（支持 **Python / Go / Node.js** 切换、**一键复制**、**一键导入工作台新建**），以及使用官方/社区 MCP SDK（`FastMCP`、`@modelcontextprotocol/sdk`、`mcp-go`）挂载独立服务的进阶指引。
    - 点击 **「生成默认参数」** -> **「▶ 试运行」** 实时查看结果；点击 **「保存并发布 (Ctrl+S)」** 立即热生效，**无需重启 `mcp_hub.py`、无需重新编译 COLO PLAY `.rom`**！
 
 ---

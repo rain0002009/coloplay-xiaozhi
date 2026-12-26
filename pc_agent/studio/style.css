@@ -563,6 +563,19 @@ html, body {
   white-space: pre;
 }
 
+/* 三语言速览 & 进阶 SDK 卡片网格 */
+.quick-grid,
+.sdk-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 12px;
+}
+.quick-grid .tut-pre,
+.sdk-grid .tut-pre {
+  font-size: 12px;
+  padding: 10px 12px;
+}
+
 /* FAQ */
 .faq-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 12px; }
 .faq-q { margin: 0 0 6px; font-size: 14px; color: var(--accent); }
@@ -613,6 +626,7 @@ html, body {
 
 @media (max-width: 1020px) {
   .steps-grid { grid-template-columns: repeat(2, 1fr); }
+  .quick-grid, .sdk-grid { grid-template-columns: 1fr; }
   .tut-two-col { grid-template-columns: 1fr; }
   .faq-grid { grid-template-columns: 1fr; }
 }

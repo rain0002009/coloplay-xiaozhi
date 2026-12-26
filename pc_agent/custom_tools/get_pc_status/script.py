@@ -1,17 +1,14 @@
-#!/usr/bin/env python3
-"""默认用户脚本：查询 Windows 电脑在线状态与待执行关机倒计时（可在脚本工作台自由修改、停用或删除）。"""
+"""默认用户脚本：查询 Windows 电脑在线状态与关机倒计时（极简 Runner 写法，可自由修改或删除）。"""
 
 import json
-import os
 import platform
 import socket
-import sys
 import time
 from pathlib import Path
 
 
-def read_remaining() -> int:
-    base = Path(os.environ.get("MCP_CACHE_DIR") or (Path(__file__).resolve().parent.parent / ".cache"))
+def _read_remaining(ctx) -> int:
+    base = Path(ctx.cache_dir) if ctx.cache_dir else (Path.cwd().parent / ".cache")
     sf = base / "shutdown_state.json"
     if not sf.is_file():
         return 0
@@ -23,20 +20,13 @@ def read_remaining() -> int:
         return 0
 
 
-def main() -> int:
-    _ = sys.stdin.read()
-    dry_run = os.environ.get("MCP_DRY_RUN", "0") == "1"
-    rem = read_remaining()
+def run(args, ctx):
+    rem = _read_remaining(ctx)
     parts = [f"电脑在线（主机：{socket.gethostname()}，系统：{platform.system()}）"]
-    if dry_run:
+    if ctx.dry_run:
         parts.append("演练模式")
     if rem > 0:
         parts.append(f"关机倒计时剩余 {rem} 秒")
     else:
         parts.append("当前无待执行关机任务")
-    print("，".join(parts))
-    return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())
+    return "，".join(parts)

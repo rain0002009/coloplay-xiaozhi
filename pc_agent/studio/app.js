@@ -4,7 +4,7 @@
   const LANG_MONACO = { py: "python", node: "javascript", go: "go" };
   const NAME_RE = /^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/;
 
-  // 教程页 3 个递进式多语言实战示例（Python / Go / Node.js 零第三方依赖）
+  // 教程页 3 个递进式多语言实战示例（全部采用内置轻量 Runner 极简写法，零第三方依赖）
   const TUTORIAL_EXAMPLES = [
     {
       id: "calc_bmi",
@@ -23,21 +23,13 @@
         required: ["height_cm", "weight_kg"],
       },
       codes: {
-        py: `import json
-import sys
+        py: `def run(args):
+    h = float(args.get("height_cm") or 0)
+    w = float(args.get("weight_kg") or 0)
+    if h <= 0 or w <= 0:
+        raise ValueError("身高和体重必须大于 0。")
 
-
-def main() -> None:
-    payload = json.loads(sys.stdin.read() or "{}")
-    args = payload.get("arguments") or {}
-    height_cm = float(args.get("height_cm") or 0)
-    weight_kg = float(args.get("weight_kg") or 0)
-
-    if height_cm <= 0 or weight_kg <= 0:
-        print("身高和体重必须大于 0。", file=sys.stderr)
-        sys.exit(1)
-
-    bmi = weight_kg / ((height_cm / 100.0) ** 2)
+    bmi = w / ((h / 100.0) ** 2)
     if bmi < 18.5:
         advice = "偏瘦，注意均衡营养。"
     elif bmi < 24.0:
@@ -47,41 +39,20 @@ def main() -> None:
     else:
         advice = "偏胖，建议合理控制饮食并坚持锻炼。"
 
-    print(f"身高 {height_cm:.0f} 厘米、体重 {weight_kg:.1f} 公斤，BMI 为 {bmi:.1f}，属于{advice}")
-
-
-if __name__ == "__main__":
-    main()
+    return f"身高 {h:.0f} 厘米、体重 {w:.1f} 公斤，BMI 为 {bmi:.1f}，属于{advice}"
 `,
         go: `package main
 
 import (
-	"encoding/json"
+	"errors"
 	"fmt"
-	"io"
-	"os"
 )
 
-type Input struct {
-	Tool      string ` + "`json:\"tool\"`" + `
-	Arguments struct {
-		HeightCm float64 ` + "`json:\"height_cm\"`" + `
-		WeightKg float64 ` + "`json:\"weight_kg\"`" + `
-	} ` + "`json:\"arguments\"`" + `
-}
-
-func main() {
-	raw, _ := io.ReadAll(os.Stdin)
-	var in Input
-	if err := json.Unmarshal(raw, &in); err != nil {
-		fmt.Fprintln(os.Stderr, "参数解析失败:", err)
-		os.Exit(1)
-	}
-	h := in.Arguments.HeightCm
-	w := in.Arguments.WeightKg
+func Run(args Args) (any, error) {
+	h := args.Float("height_cm", 0)
+	w := args.Float("weight_kg", 0)
 	if h <= 0 || w <= 0 {
-		fmt.Fprintln(os.Stderr, "身高和体重必须大于 0。")
-		os.Exit(1)
+		return nil, errors.New("身高和体重必须大于 0。")
 	}
 
 	bmi := w / ((h / 100.0) * (h / 100.0))
@@ -94,31 +65,24 @@ func main() {
 	case bmi >= 24.0:
 		advice = "轻微超重，建议适当增加有氧运动。"
 	}
-	fmt.Printf("身高 %.0f 厘米、体重 %.1f 公斤，BMI 为 %.1f，属于%s\\n", h, w, bmi, advice)
+	return fmt.Sprintf("身高 %.0f 厘米、体重 %.1f 公斤，BMI 为 %.1f，属于%s", h, w, bmi, advice), nil
 }
 `,
-        node: `const fs = require("fs");
+        node: `module.exports = (args) => {
+  const h = Number(args.height_cm || 0);
+  const w = Number(args.weight_kg || 0);
+  if (!(h > 0) || !(w > 0)) {
+    throw new Error("身高和体重必须大于 0。");
+  }
 
-const raw = fs.readFileSync(0, "utf8") || "{}";
-const payload = JSON.parse(raw);
-const args = payload.arguments || {};
-const heightCm = Number(args.height_cm || 0);
-const weightKg = Number(args.weight_kg || 0);
+  const bmi = w / Math.pow(h / 100, 2);
+  let advice = "标准健康范围，继续保持！";
+  if (bmi < 18.5) advice = "偏瘦，注意均衡营养。";
+  else if (bmi >= 28) advice = "偏胖，建议合理控制饮食并坚持锻炼。";
+  else if (bmi >= 24) advice = "轻微超重，建议适当增加有氧运动。";
 
-if (!(heightCm > 0) || !(weightKg > 0)) {
-  console.error("身高和体重必须大于 0。");
-  process.exit(1);
-}
-
-const bmi = weightKg / Math.pow(heightCm / 100, 2);
-let advice = "标准健康范围，继续保持！";
-if (bmi < 18.5) advice = "偏瘦，注意均衡营养。";
-else if (bmi >= 28) advice = "偏胖，建议合理控制饮食并坚持锻炼。";
-else if (bmi >= 24) advice = "轻微超重，建议适当增加有氧运动。";
-
-console.log(
-  ` + "`身高 ${heightCm.toFixed(0)} 厘米、体重 ${weightKg.toFixed(1)} 公斤，BMI 为 ${bmi.toFixed(1)}，属于${advice}`" + `
-);
+  return ` + "`身高 ${h.toFixed(0)} 厘米、体重 ${w.toFixed(1)} 公斤，BMI 为 ${bmi.toFixed(1)}，属于${advice}`" + `;
+};
 `,
       },
     },
@@ -137,17 +101,13 @@ console.log(
         },
       },
       codes: {
-        py: `import json
-import os
+        py: `import os
 import platform
 import shutil
 import socket
-import sys
 
 
-def main() -> None:
-    payload = json.loads(sys.stdin.read() or "{}")
-    args = payload.get("arguments") or {}
+def run(args, ctx):
     drive = str(args.get("drive") or "C:").strip().upper()
     if len(drive) == 1 and drive.isalpha():
         drive += ":"
@@ -155,72 +115,57 @@ def main() -> None:
 
     total, used, free = shutil.disk_usage(target)
     gb = 1024 ** 3
-    print(
-        f"主机 {socket.gethostname()}（{platform.system()} {platform.release()}，"
+    mode = "（演练模式）" if ctx.dry_run else ""
+    return (
+        f"主机 {socket.gethostname()}{mode}（{platform.system()} {platform.release()}，"
         f"{os.cpu_count() or 0} 核 CPU），磁盘 {drive} 总容量 {total / gb:.1f} GB，"
         f"剩余可用 {free / gb:.1f} GB（已用 {used * 100 / total:.0f}%）。"
     )
-
-
-if __name__ == "__main__":
-    main()
 `,
         go: `package main
 
 import (
-	"encoding/json"
 	"fmt"
-	"io"
 	"os"
 	"runtime"
 	"strings"
 )
 
-type Input struct {
-	Arguments struct {
-		Drive string ` + "`json:\"drive\"`" + `
-	} ` + "`json:\"arguments\"`" + `
-}
-
-func main() {
-	raw, _ := io.ReadAll(os.Stdin)
-	var in Input
-	_ = json.Unmarshal(raw, &in)
-	drive := strings.TrimSpace(strings.ToUpper(in.Arguments.Drive))
-	if drive == "" {
-		drive = "C:"
+func Run(args Args, ctx Context) (any, error) {
+	drive := strings.TrimSpace(strings.ToUpper(args.String("drive", "C:")))
+	if len(drive) == 1 {
+		drive += ":"
 	}
 	host, _ := os.Hostname()
 	cwd, _ := os.Getwd()
-	fmt.Printf(
-		"主机 %s（%s/%s，%d 核 CPU），查询盘符 %s，当前工作目录 %s。\\n",
-		host, runtime.GOOS, runtime.GOARCH, runtime.NumCPU(), drive, cwd,
-	)
+	return fmt.Sprintf(
+		"主机 %s（%s/%s，%d 核 CPU，dryRun=%v），查询盘符 %s，目录 %s。",
+		host, runtime.GOOS, runtime.GOARCH, runtime.NumCPU(), ctx.DryRun, drive, cwd,
+	), nil
 }
 `,
         node: `const fs = require("fs");
 const os = require("os");
 
-const payload = JSON.parse(fs.readFileSync(0, "utf8") || "{}");
-const args = payload.arguments || {};
-let drive = String(args.drive || "C:").trim().toUpperCase();
-if (drive.length === 1) drive += ":";
+module.exports = (args, ctx) => {
+  let drive = String(args.drive || "C:").trim().toUpperCase();
+  if (drive.length === 1) drive += ":";
 
-const totalMemGb = (os.totalmem() / 1024 ** 3).toFixed(1);
-const freeMemGb = (os.freemem() / 1024 ** 3).toFixed(1);
-let diskText = "";
-if (typeof fs.statfsSync === "function") {
-  try {
-    const st = fs.statfsSync(process.platform === "win32" ? drive + "\\\\" : "/");
-    const totalGb = ((st.blocks * st.bsize) / 1024 ** 3).toFixed(1);
-    const freeGb = ((st.bavail * st.bsize) / 1024 ** 3).toFixed(1);
-    diskText = ` + "`，磁盘 ${drive} 剩余 ${freeGb}/${totalGb} GB`" + `;
-  } catch (_) {}
-}
+  const totalMemGb = (os.totalmem() / 1024 ** 3).toFixed(1);
+  const freeMemGb = (os.freemem() / 1024 ** 3).toFixed(1);
+  let diskText = "";
+  if (typeof fs.statfsSync === "function") {
+    try {
+      const st = fs.statfsSync(process.platform === "win32" ? drive + "\\\\" : "/");
+      const totalGb = ((st.blocks * st.bsize) / 1024 ** 3).toFixed(1);
+      const freeGb = ((st.bavail * st.bsize) / 1024 ** 3).toFixed(1);
+      diskText = ` + "`，磁盘 ${drive} 剩余 ${freeGb}/${totalGb} GB`" + `;
+    } catch (_) {}
+  }
 
-console.log(
-  ` + "`主机 ${os.hostname()}（${os.cpus().length} 核 CPU），内存剩余 ${freeMemGb}/${totalMemGb} GB${diskText}。`" + `
-);
+  const mode = ctx.dryRun ? "（演练模式）" : "";
+  return ` + "`主机 ${os.hostname()}${mode}（${os.cpus().length} 核 CPU），内存剩余 ${freeMemGb}/${totalMemGb} GB${diskText}。`" + `;
+};
 `,
       },
     },
@@ -247,21 +192,15 @@ console.log(
       },
       codes: {
         py: `import json
-import sys
-import urllib.error
 import urllib.request
 
 
-def main() -> None:
-    payload = json.loads(sys.stdin.read() or "{}")
-    args = payload.get("arguments") or {}
+def run(args):
     url = str(args.get("url") or "").strip()
     method = str(args.get("method") or "GET").upper()
     message = str(args.get("message") or "")
-
     if not url.startswith(("http://", "https://")):
-        print("仅支持 http:// 或 https:// 地址。", file=sys.stderr)
-        sys.exit(1)
+        raise ValueError("仅支持 http:// 或 https:// 地址。")
 
     data = None
     headers = {"User-Agent": "coloplay-mcp-script/1.0"}
@@ -270,62 +209,38 @@ def main() -> None:
         headers["Content-Type"] = "application/json"
 
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            body = resp.read(512).decode("utf-8", errors="replace").strip()
-            print(f"请求成功（HTTP {resp.status}），返回摘要：{body[:180]}")
-    except urllib.error.URLError as exc:
-        print(f"网络请求失败: {exc}", file=sys.stderr)
-        sys.exit(1)
-
-
-if __name__ == "__main__":
-    main()
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        body = resp.read(512).decode("utf-8", errors="replace").strip()
+        return f"请求成功（HTTP {resp.status}），返回摘要：{body[:180]}"
 `,
         go: `package main
 
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
-	"os"
 	"strings"
 	"time"
 )
 
-type Input struct {
-	Arguments struct {
-		URL     string ` + "`json:\"url\"`" + `
-		Method  string ` + "`json:\"method\"`" + `
-		Message string ` + "`json:\"message\"`" + `
-	} ` + "`json:\"arguments\"`" + `
-}
-
-func main() {
-	raw, _ := io.ReadAll(os.Stdin)
-	var in Input
-	_ = json.Unmarshal(raw, &in)
-	u := strings.TrimSpace(in.Arguments.URL)
+func Run(args Args) (any, error) {
+	u := strings.TrimSpace(args.String("url", ""))
 	if !strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://") {
-		fmt.Fprintln(os.Stderr, "仅支持 http:// 或 https:// 地址。")
-		os.Exit(1)
+		return nil, errors.New("仅支持 http:// 或 https:// 地址。")
 	}
-	method := strings.ToUpper(strings.TrimSpace(in.Arguments.Method))
-	if method == "" {
-		method = "GET"
-	}
+	method := strings.ToUpper(strings.TrimSpace(args.String("method", "GET")))
 
 	var body io.Reader
 	if method == "POST" {
-		b, _ := json.Marshal(map[string]string{"message": in.Arguments.Message})
+		b, _ := json.Marshal(map[string]string{"message": args.String("message", "")})
 		body = bytes.NewReader(b)
 	}
 	req, err := http.NewRequest(method, u, body)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "构造请求失败:", err)
-		os.Exit(1)
+		return nil, err
 	}
 	if method == "POST" {
 		req.Header.Set("Content-Type", "application/json")
@@ -334,8 +249,7 @@ func main() {
 	client := &http.Client{Timeout: 10 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "网络请求失败:", err)
-		os.Exit(1)
+		return nil, err
 	}
 	defer resp.Body.Close()
 
@@ -344,21 +258,16 @@ func main() {
 	if len(summary) > 180 {
 		summary = summary[:180]
 	}
-	fmt.Printf("请求成功（HTTP %d），返回摘要：%s\\n", resp.StatusCode, summary)
+	return fmt.Sprintf("请求成功（HTTP %d），返回摘要：%s", resp.StatusCode, summary), nil
 }
 `,
-        node: `const fs = require("fs");
-
-async function main() {
-  const payload = JSON.parse(fs.readFileSync(0, "utf8") || "{}");
-  const args = payload.arguments || {};
+        node: `module.exports = async (args) => {
   const url = String(args.url || "").trim();
   const method = String(args.method || "GET").toUpperCase();
   const message = String(args.message || "");
 
   if (!url.startsWith("http://") && !url.startsWith("https://")) {
-    console.error("仅支持 http:// 或 https:// 地址。");
-    process.exit(1);
+    throw new Error("仅支持 http:// 或 https:// 地址。");
   }
 
   const opts = { method, headers: { "User-Agent": "coloplay-mcp-script/1.0" } };
@@ -369,13 +278,8 @@ async function main() {
 
   const resp = await fetch(url, opts);
   const text = (await resp.text()).trim().slice(0, 180);
-  console.log(` + "`请求成功（HTTP ${resp.status}），返回摘要：${text}`" + `);
-}
-
-main().catch((err) => {
-  console.error("网络请求失败:", err && err.message ? err.message : err);
-  process.exit(1);
-});
+  return ` + "`请求成功（HTTP ${resp.status}），返回摘要：${text}`" + `;
+};
 `,
       },
     },

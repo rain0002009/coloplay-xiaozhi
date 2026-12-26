@@ -12,7 +12,7 @@
     <div class="brand">
       <span class="brand-dot"></span>
       <span class="brand-title">COLO PLAY MCP 工作台</span>
-      <span class="brand-sub">Monaco · Python · Go · Node.js</span>
+      <span class="brand-sub">Monaco · 内置轻量 Runner · 热发布</span>
     </div>
 
     <nav class="main-nav" aria-label="主功能导航">
@@ -117,7 +117,7 @@
                 <span class="card-title">脚本源码 <span id="codeFileHint" class="muted-tag">script.py</span></span>
                 <span id="monacoStatusBadge" class="pill pill-info">Monaco 加载中...</span>
               </div>
-              <span class="proto-tip">stdin 传入 JSON <code>{"tool","arguments"}</code> · stdout 输出即返回给小智</span>
+              <span class="proto-tip">内置 Runner：Python <code>def run(args, ctx)</code> · Node <code>module.exports = (args, ctx) =&gt; ...</code> · Go <code>func Run(args Args, ctx Context) (any, error)</code></span>
             </div>
             <div id="monacoFallbackBanner" class="warn-banner hidden" style="margin-bottom:8px"></div>
             <div id="monacoContainer" class="monaco-box monaco-box-main"></div>
@@ -172,10 +172,10 @@
       <!-- 顶部 Hero -->
       <section class="tut-hero">
         <div>
-          <span class="pill pill-info">手把手实战指南 · 零编译热发布</span>
+          <span class="pill pill-info">内置轻量 Runner / Helper · 3 行代码写完一个 MCP 工具</span>
           <h1>如何为 COLO PLAY 小智 AI 编写自定义 MCP 工具</h1>
           <p class="tut-lead">
-            只要会写一段从 <code>stdin</code> 读 JSON、往 <code>stdout</code> 打印结果的脚本（支持 <strong>Python</strong> / <strong>Go</strong> / <strong>Node.js</strong>），保存后即可自动以标准 MCP 协议暴露给 COLO PLAY，无需重启电脑服务，更无需重新编译硬件 ROM。
+            工作台内置了 <strong>Python / Go / Node.js</strong> 三语言轻量 Runner 与 Helper：无需手动读 <code>stdin</code>、无需自己写 <code>json.loads / json.Unmarshal</code>、无需手写 <code>main()</code>。只需编写核心函数并返回结果，保存即可通过标准 MCP 热发布给小智调用；同时也 <strong>100% 向后兼容</strong>传统 <code>stdin → stdout</code> 完整脚本。
           </p>
         </div>
         <div class="tut-hero-actions">
@@ -191,13 +191,13 @@
           <div class="flow-node">
             <div class="flow-step">STEP 1</div>
             <div class="flow-title">语音指令</div>
-            <div class="flow-desc">你对 COLO PLAY 说出需求（如“查一下电脑剩余磁盘空间”）</div>
+            <div class="flow-desc">你对 COLO PLAY 说出需求（如“帮我算一下身高 175 体重 68 的 BMI”）</div>
           </div>
           <div class="flow-arrow">→</div>
           <div class="flow-node">
             <div class="flow-step">STEP 2</div>
             <div class="flow-title">小智 AI 路由</div>
-            <div class="flow-desc">小智根据 <code>description</code> 与参数 Schema 选择工具并下发 <code>tools/call</code></div>
+            <div class="flow-desc">小智根据工具 <code>description</code> 和参数 Schema 自动填参并发起 <code>tools/call</code></div>
           </div>
           <div class="flow-arrow">→</div>
           <div class="flow-node">
@@ -208,109 +208,143 @@
           <div class="flow-arrow">→</div>
           <div class="flow-node flow-node-accent">
             <div class="flow-step">STEP 4</div>
-            <div class="flow-title">执行你的脚本</div>
-            <div class="flow-desc">通过 <code>stdin</code> 传入 JSON 参数，捕获 <code>stdout</code> 文本作为结果</div>
+            <div class="flow-title">内置 Runner 执行</div>
+            <div class="flow-desc">自动解析 JSON 参数、注入 <code>ctx</code>，调用你的函数并把返回值序列化</div>
           </div>
           <div class="flow-arrow">→</div>
           <div class="flow-node">
             <div class="flow-step">STEP 5</div>
             <div class="flow-title">语音播报</div>
-            <div class="flow-desc">小智 AI 读取返回的文字，自然地用语音播报给你听</div>
+            <div class="flow-desc">小智 AI 读取返回的中文结果或 JSON，自然地用语音播报给你听</div>
           </div>
         </div>
       </section>
 
-      <!-- 2. 手把手 4 步创建 -->
+      <!-- 2. 三语言极简写法速览与 API 速查表 -->
       <section class="tut-section">
-        <h2 class="tut-h2">2. 手把手 4 步创建你的第一个 MCP 工具</h2>
-        <div class="steps-grid">
-          <div class="step-card">
-            <div class="step-num">01</div>
-            <h3>起规范的英文工具名</h3>
-            <p>必须以英文字母开头，仅包含字母、数字、下划线或短横线（如 <code>calc_bmi</code>、<code>open_music</code>），长度不超过 64 字符。工具文件会保存在 <code>pc_agent/custom_tools/&lt;工具名&gt;/</code> 下。</p>
-          </div>
-          <div class="step-card">
-            <div class="step-num">02</div>
-            <h3>写清给 AI 看的描述</h3>
-            <p><code>description</code> 是决定小智 AI <strong>会不会、何时调用</strong>的关键！写清使用场景与边界，例如写「查询 Windows 电脑主机名和各磁盘剩余空间」，不要只写「查电脑」。</p>
-          </div>
-          <div class="step-card">
-            <div class="step-num">03</div>
-            <h3>配置可视化输入参数</h3>
-            <p>在「可视化参数」表格里添加参数名、类型（<code>string</code>/<code>integer</code>/<code>number</code>/<code>boolean</code>）、描述、默认值与是否必填，系统会自动同步生成标准 JSON Schema。</p>
-          </div>
-          <div class="step-card">
-            <div class="step-num">04</div>
-            <h3>试运行验证 → 保存热生效</h3>
-            <p>在 Monaco Editor 中写好代码，点「生成默认参数」→「▶ 试运行」即时查看 stdout/stderr/耗时；确认无误后按 <code>Ctrl+S</code> 保存，MCP Hub 立即热发布生效。</p>
-          </div>
-        </div>
-      </section>
-
-      <!-- 3. 协议与环境变量速查表 -->
-      <section class="tut-section">
-        <h2 class="tut-h2">3. 输入 / 输出与环境变量约定速查表</h2>
-        <div class="tut-two-col">
+        <h2 class="tut-h2">2. 三语言极简写法速览与 Runner / Helper API 速查表</h2>
+        <div class="quick-grid">
           <div class="card">
             <div class="card-head">
-              <span class="card-title">标准 stdin JSON 输入格式</span>
-              <span class="muted-tag">UTF-8</span>
+              <span class="card-title"><span class="lang-tag lang-py">PY</span> Python 极简写法</span>
+              <span class="muted-tag">3 行起步</span>
             </div>
-            <pre class="tut-pre">{
-  "tool": "calc_bmi",
-  "arguments": {
-    "height_cm": 175,
-    "weight_kg": 68
-  }
-}</pre>
+            <pre class="tut-pre">def run(args, ctx):
+    who = args.get("name", "世界")
+    return f"你好，{who}！"</pre>
             <p class="muted-hint" style="margin:8px 0 0">
-              <strong>stdout 返回规则：</strong>脚本打印到标准输出的 UTF-8 文本（纯文本或 JSON 字符串皆可）会直接作为 MCP <code>content[0].text</code> 返回给小智 AI。建议输出简明口语化的中文结果，语音播报体验最佳。
+              也支持 <code>def run(args):</code>、<code>async def run(args, ctx):</code> 以及 <code>import mcp_helper as mcp</code>。
             </p>
           </div>
 
           <div class="card">
             <div class="card-head">
-              <span class="card-title">环境变量与运行行为</span>
-              <span class="muted-tag">自动注入</span>
+              <span class="card-title"><span class="lang-tag lang-node">NODE</span> Node.js 极简写法</span>
+              <span class="muted-tag">3 行起步</span>
             </div>
-            <table class="cheat-table">
-              <thead>
-                <tr>
-                  <th>名称 / 机制</th>
-                  <th>说明</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr>
-                  <td><code>MCP_TOOL_NAME</code></td>
-                  <td>当前被调用的工具名（等同 <code>stdin.tool</code>）</td>
-                </tr>
-                <tr>
-                  <td><code>MCP_ARGS_JSON</code></td>
-                  <td>UTF-8 编码的参数 JSON 字符串（无需读 stdin 也能直接取）</td>
-                </tr>
-                <tr>
-                  <td><code>MCP_DRY_RUN</code></td>
-                  <td><code>1</code> 表示安全演练模式（涉及关机等危险操作务必跳过真实执行），<code>0</code> 为正常模式</td>
-                </tr>
-                <tr>
-                  <td><code>MCP_DEFAULT_DELAY</code></td>
-                  <td>配置中的默认延迟秒数（如默认 <code>shutdown_pc</code> 脚本读取它）</td>
-                </tr>
-                <tr>
-                  <td><code>MCP_CACHE_DIR</code></td>
-                  <td>可持久化状态/缓存目录（<code>pc_agent/custom_tools/.cache</code>）</td>
-                </tr>
-                <tr>
-                  <td><strong>非 0 退出码</strong></td>
-                  <td>自动返回 <code>isError: true</code>，并把 <code>stderr</code>/<code>stdout</code> 错误详情告诉小智</td>
-                </tr>
-                <tr>
-                  <td><strong>超时 &amp; Go 缓存</strong></td>
-                  <td>默认超时 15s（最高 120s），超时强杀进程树；Go 源码按 SHA-256 编译缓存，二次调用毫秒级响应</td>
-                </tr>
-              </tbody>
-            </table>
+            <pre class="tut-pre">module.exports = async (args, ctx) =&gt; {
+  const who = args.name || "世界";
+  return `你好，${who}！`;
+};</pre>
+            <p class="muted-hint" style="margin:8px 0 0">
+              兼容同步函数、<code>exports.run</code>、ESM <code>export default async function run(args, ctx)</code> 与全局 <code>mcp</code>。
+            </p>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <span class="card-title"><span class="lang-tag lang-go">GO</span> Go 极简写法</span>
+              <span class="muted-tag">免 main()</span>
+            </div>
+            <pre class="tut-pre">package main
+import "fmt"
+
+func Run(args Args, ctx Context) (any, error) {
+    who := args.String("name", "世界")
+    return fmt.Sprintf("你好，%s！", who), nil
+}</pre>
+            <p class="muted-hint" style="margin:8px 0 0">
+              也支持单参 <code>func Run(args Args) (any, error)</code>，自动注入 <code>main()</code> 并按 SHA-256 缓存编译二进制。
+            </p>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <span class="card-title">Runner / Helper 能力与返回值约定速查表</span>
+            <span class="pill pill-ok">100% 兼容传统 stdin / stdout 老脚本</span>
+          </div>
+          <table class="cheat-table">
+            <thead>
+              <tr>
+                <th style="width:120px">语言</th>
+                <th style="width:220px">推荐入口签名</th>
+                <th>内置 Helper / 上下文 <code>ctx</code></th>
+                <th style="width:260px">返回值与错误处理</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><span class="lang-tag lang-py">Python</span></td>
+                <td><code>def run(args)</code><br><code>def run(args, ctx)</code><br><code>async def run(...)</code></td>
+                <td>
+                  <code>ctx.tool</code> / <code>ctx.dry_run</code> / <code>ctx.default_delay</code> / <code>ctx.cache_dir</code><br>
+                  <code>import mcp_helper as mcp</code>：<code>mcp.args()</code>、<code>mcp.arg(k, def)</code>、<code>mcp.ok(data)</code>、<code>mcp.fail(msg)</code>、<code>mcp.is_dry_run()</code>
+                </td>
+                <td>返回 <code>str/int/float/bool</code> 直接输出，<code>dict/list</code> 自动转中文 JSON，<code>None</code> 保持已 print 内容；抛异常或 <code>mcp.fail()</code> 自动返回 <code>isError: true</code>。</td>
+              </tr>
+              <tr>
+                <td><span class="lang-tag lang-node">Node.js</span></td>
+                <td><code>module.exports = (args, ctx) =&gt; ...</code><br><code>exports.run = async ...</code><br><code>export default async function run(...)</code></td>
+                <td>
+                  <code>ctx = { tool, dryRun, defaultDelay, cacheDir }</code><br>
+                  全局 <code>mcp</code> 或 <code>require("mcp_helper")</code>：<code>mcp.args()</code>、<code>mcp.arg(k, def)</code>、<code>mcp.ok(data)</code>、<code>mcp.fail(msg)</code>、<code>mcp.dryRun</code>
+                </td>
+                <td>支持同步与 <code>Promise</code>；字符串直接输出，对象/数组自动 <code>JSON.stringify</code>；<code>throw new Error(...)</code> 或 <code>mcp.fail()</code> 自动返回 <code>isError: true</code>。</td>
+              </tr>
+              <tr>
+                <td><span class="lang-tag lang-go">Go</span></td>
+                <td><code>func Run(args Args) (any, error)</code><br><code>func Run(args Args, ctx Context) (any, error)</code></td>
+                <td>
+                  <code>args.String(k, def)</code>、<code>args.Int(k, def)</code>、<code>args.Float(k, def)</code>、<code>args.Bool(k, def)</code>、<code>args.Raw(k)</code>、<code>args.Bind(&amp;dst)</code><br>
+                  <code>ctx</code> 与全局 <code>MCP</code>：<code>Tool</code>、<code>DryRun</code>、<code>DefaultDelay</code>、<code>CacheDir</code>
+                </td>
+                <td><code>err != nil</code> 自动写 stderr 并返回 <code>isError: true</code>；返回字符串/数字直接输出，<code>map</code>/<code>slice</code>/<code>struct</code> 自动 JSON 序列化。</td>
+              </tr>
+              <tr>
+                <td><strong>传统模式兼容</strong></td>
+                <td>Python 不写 <code>run</code> / Node 不写导出 / Go 自写 <code>func main()</code></td>
+                <td>仍完整透传 <code>stdin</code> JSON <code>{"tool","arguments"}</code> 与环境变量 <code>MCP_TOOL_NAME</code>、<code>MCP_ARGS_JSON</code>、<code>MCP_DRY_RUN</code>、<code>MCP_DEFAULT_DELAY</code>、<code>MCP_CACHE_DIR</code>。</td>
+                <td>老脚本无需任何修改即可原样运行，超时默认 15s（上限 120s），超时强杀进程树防僵尸进程。</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- 3. 手把手 4 步创建 -->
+      <section class="tut-section">
+        <h2 class="tut-h2">3. 手把手 4 步创建你的第一个 MCP 工具</h2>
+        <div class="steps-grid">
+          <div class="step-card">
+            <div class="step-num">01</div>
+            <h3>起规范的英文工具名</h3>
+            <p>必须以英文字母开头，仅包含字母、数字、下划线或短横线（如 <code>calc_bmi</code>、<code>open_music</code>），最长 64 字符。保存在 <code>pc_agent/custom_tools/&lt;工具名&gt;/</code>。</p>
+          </div>
+          <div class="step-card">
+            <div class="step-num">02</div>
+            <h3>写清给 AI 看的描述</h3>
+            <p><code>description</code> 决定小智 AI <strong>何时触发该工具</strong>！写清使用场景与入参含义，例如「计算用户 BMI 身体质量指数并给建议」，避免含糊描述。</p>
+          </div>
+          <div class="step-card">
+            <div class="step-num">03</div>
+            <h3>配置可视化输入参数</h3>
+            <p>在「可视化参数」添加参数名、类型（<code>string</code>/<code>integer</code>/<code>number</code>/<code>boolean</code>）、描述、默认值与是否必填，自动生成标准 JSON Schema。</p>
+          </div>
+          <div class="step-card">
+            <div class="step-num">04</div>
+            <h3>写核心函数 → 试运行热发布</h3>
+            <p>只需在 Monaco Editor 里写好 <code>run / module.exports / Run</code>，点「▶ 试运行」验收后按 <code>Ctrl+S</code>，MCP Hub 立即热生效，无需重启服务或重编译 ROM。</p>
           </div>
         </div>
       </section>
@@ -319,8 +353,8 @@
       <section class="tut-section">
         <div class="tut-section-head">
           <div>
-            <h2 class="tut-h2" style="margin-bottom:4px">4. 递进式实战示例（支持 Python / Go / Node.js 切换）</h2>
-            <p class="muted-hint" style="margin:0">每个示例均零第三方依赖，可切换语言对比写法，并支持一键复制或直接导入工作台试运行。</p>
+            <h2 class="tut-h2" style="margin-bottom:4px">4. 递进式实战示例（全部采用轻量 Runner 极简写法）</h2>
+            <p class="muted-hint" style="margin:0">零第三方依赖，支持 Python / Go / Node.js 实时切换对比，点「一键导入到工作台新建」后直接点「▶ 试运行」即可体验。</p>
           </div>
           <div class="global-lang-switch">
             <span class="muted-hint">全部切换为：</span>
@@ -332,20 +366,77 @@
         <div id="tutorialExamples" class="examples-list"></div>
       </section>
 
-      <!-- 5. 常见问题排查 -->
+      <!-- 5. 进阶：官方/社区 MCP SDK 挂载独立服务 -->
       <section class="tut-section">
-        <h2 class="tut-h2">5. 常见问题排查</h2>
+        <h2 class="tut-h2">5. 进阶：何时使用官方 / 社区 MCP SDK 挂载独立服务？</h2>
+        <p class="muted-hint" style="margin:0">
+          工作台内置 Runner 适合<strong>单文件轻量工具、快速热更新、个人自动化脚本</strong>；如果你需要维护长连接状态（如数据库连接池、浏览器自动化 Playwright、复杂多工具套件）或直接复用开源社区现成的 MCP Server，推荐使用官方/社区 SDK 独立运行，并挂载到 <code>pc_agent/config.json</code> 的 <code>mcpServers</code> 中由本机 Hub 统一聚合给 COLO PLAY：
+        </p>
+
+        <div class="sdk-grid">
+          <div class="card">
+            <div class="card-head">
+              <span class="card-title"><span class="lang-tag lang-py">Python</span> FastMCP (官方 SDK)</span>
+            </div>
+            <p class="muted-hint">适合 AI/数据/本机复杂 Python 项目，装饰器 <code>@mcp.tool()</code> 自动从类型注解推导 Schema。</p>
+            <pre class="tut-pre">from mcp.server.fastmcp import FastMCP
+
+mcp = FastMCP("my-tools")
+
+@mcp.tool()
+def query_db(keyword: str) -&gt; str:
+    return f"查询到与 {keyword} 相关的 3 条记录"
+
+if __name__ == "__main__":
+    mcp.run()  # 默认 stdio，可由 mcpServers 托管</pre>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <span class="card-title"><span class="lang-tag lang-node">Node</span> @modelcontextprotocol/sdk</span>
+            </div>
+            <p class="muted-hint">Node/TS 生态最丰富，可直接用 <code>npx</code> 零代码挂载社区现成 MCP 服务（文件系统、GitHub、网页抓取等）。</p>
+            <pre class="tut-pre">// pc_agent/config.json -> mcpServers 示例
+"filesystem": {
+  "enabled": true,
+  "transport": "stdio",
+  "command": "npx",
+  "args": ["-y", "@modelcontextprotocol/server-filesystem", "D:/notes"],
+  "tool_prefix": "fs_"
+}</pre>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <span class="card-title"><span class="lang-tag lang-go">Go</span> mcp-go (社区主流 SDK)</span>
+            </div>
+            <p class="muted-hint">适合需要高性能并发、单文件独立部署的后端或家庭实验室服务，支持 <code>stdio</code> 或 Streamable HTTP。</p>
+            <pre class="tut-pre">// 编译为二进制或独立 HTTP 服务挂载
+"home_lab": {
+  "enabled": true,
+  "transport": "http",
+  "url": "http://127.0.0.1:9000/mcp",
+  "headers": { "Authorization": "Bearer &lt;TOKEN&gt;" },
+  "tool_prefix": "lab_"
+}</pre>
+          </div>
+        </div>
+      </section>
+
+      <!-- 6. 常见问题排查 -->
+      <section class="tut-section">
+        <h2 class="tut-h2">6. 常见问题排查</h2>
         <div class="faq-grid">
           <div class="card">
-            <h3 class="faq-q">Q1：脚本输出中文出现乱码怎么办？</h3>
+            <h3 class="faq-q">Q1：工作台极简脚本 vs 独立 MCP SDK 该怎么选？</h3>
             <p class="faq-a">
-              引擎运行 Python 时已自动注入 <code>PYTHONIOENCODING=utf-8</code>；Go 与 Node.js 默认使用 UTF-8。如果脚本内部调用了 Windows 命令行程序（如 <code>powershell</code> / <code>cmd</code>），请优先用内置标准库 API，或在解码子进程输出时指定 <code>gbk</code> / 强制 UTF-8。
+              90% 的个人语音控制、查询、Webhook、电脑自动化任务直接用本工作台的<strong>内置 Runner</strong> 即可（3–20 行代码、改完 <code>Ctrl+S</code> 秒级热生效、免装依赖）；只有当你需要复用社区大型 MCP Server 或保持常驻内存连接时，再用 <code>mcpServers</code> 挂载外部服务。
             </p>
           </div>
           <div class="card">
             <h3 class="faq-q">Q2：Go 脚本第一次运行为什么需要 1~3 秒？</h3>
             <p class="faq-a">
-              首次运行或修改代码后，引擎会自动执行 <code>go build</code> 并按源码 SHA-256 把编译后的 <code>.exe</code> 缓存到 <code>custom_tools/.cache</code>。之后小智每次语音调用都直接命中缓存，通常在 20ms 内返回！
+              首次运行或修改代码后，引擎会把用户源码和内置 <code>go_helper.go</code> 一起按 SHA-256 哈希编译缓存到 <code>custom_tools/.cache/go_bins/</code>。之后小智每次语音调用都直接命中缓存二进制，通常在 20ms 内返回！
             </p>
           </div>
           <div class="card">
@@ -357,7 +448,7 @@
           <div class="card">
             <h3 class="faq-q">Q4：默认的 <code>shutdown_pc</code> 可以改写或删除吗？</h3>
             <p class="faq-a">
-              完全可以！<code>shutdown_pc</code>、<code>cancel_shutdown</code>、<code>get_pc_status</code> 均以普通默认脚本保存在 <code>pc_agent/custom_tools/</code> 中。你可以直接在左侧栏点开它们修改逻辑、停用或删除；删除后重启服务也不会强制恢复。
+              完全可以！<code>shutdown_pc</code>、<code>cancel_shutdown</code>、<code>get_pc_status</code>、<code>get_local_time</code> 均已升级为极简 Runner 写法保存在 <code>pc_agent/custom_tools/</code> 中。点开即可在 Monaco Editor 修改逻辑、停用或删除；删除后重启服务不会恢复。
             </p>
           </div>
         </div>
