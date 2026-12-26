@@ -133,22 +133,51 @@ function Resolve-RealPythonExe {
 }
 
 function Stop-ExistingMcpHubProcesses {
+    param([int]$ListenPort = 18765)
+
+    $targetPids = New-Object System.Collections.Generic.HashSet[int]
     $procs = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
         ($_.Name -ieq "python.exe" -or $_.Name -ieq "pythonw.exe") -and
         $_.CommandLine -and
         ($_.CommandLine -match 'mcp_hub\.py' -or $_.CommandLine -match 'pc_power_agent\.py')
     }
-    $stopped = 0
     foreach ($p in $procs) {
+        [void]$targetPids.Add([int]$p.ProcessId)
+    }
+
+    # 若旧进程由管理员权限启动，非管理员无法读取其 CommandLine，但可通过监听端口识别
+    $listeners = Get-NetTCPConnection -LocalPort $ListenPort -State Listen -ErrorAction SilentlyContinue
+    foreach ($l in $listeners) {
+        $ownerPid = [int]$l.OwningProcess
+        if ($ownerPid -gt 0) {
+            $gp = Get-Process -Id $ownerPid -ErrorAction SilentlyContinue
+            if ($gp -and ($gp.ProcessName -ieq "python" -or $gp.ProcessName -ieq "pythonw")) {
+                [void]$targetPids.Add($ownerPid)
+            }
+        }
+    }
+
+    $stopped = 0
+    $failedPids = @()
+    foreach ($procId in $targetPids) {
         try {
-            Stop-Process -Id $p.ProcessId -Force -ErrorAction Stop
+            Stop-Process -Id $procId -Force -ErrorAction Stop
             $stopped++
-        } catch {}
+        } catch {
+            $failedPids += $procId
+        }
     }
     if ($stopped -gt 0) {
         Write-Host "[OK] 已结束 $stopped 个旧的 mcp_hub 后台进程，准备干净重启..." -ForegroundColor Yellow
-        Start-Sleep -Milliseconds 400
+        Start-Sleep -Milliseconds 500
     }
+    if ($failedPids.Count -gt 0) {
+        $pidText = ($failedPids -join ", ")
+        Write-Host "[错误] 无法结束正在占用端口 $ListenPort 的旧进程 (PID: $pidText)，该进程可能是以管理员权限启动的。" -ForegroundColor Red
+        Write-Host "  请右键以「管理员身份运行」PowerShell 后再执行 .\pc_agent\install_autostart.ps1 -StartNow 完成干净重启。" -ForegroundColor Yellow
+        return $false
+    }
+    return $true
 }
 
 # 1. 解析真实 Python 可执行路径（彻底绕开 mise shim 与 WindowsApps stub）
@@ -168,9 +197,6 @@ if (-not (Test-Path -LiteralPath $configPath)) {
         default_delay_seconds = $DefaultDelay
         lan_only              = $true
         dry_run               = $false
-        builtin_tools         = [ordered]@{
-            power_control = [ordered]@{ enabled = $true }
-        }
         mcpServers            = [ordered]@{}
     }
     $cfg | ConvertTo-Json -Depth 6 | Set-Content -Path $configPath -Encoding UTF8
@@ -226,7 +252,9 @@ if ($isAdmin) {
 
 # 6. -StartNow：先温和结束旧进程，拉起无窗口后台服务，并轮询 /health 做真实健康检查
 if ($StartNow) {
-    Stop-ExistingMcpHubProcesses
+    if (-not (Stop-ExistingMcpHubProcesses -ListenPort $Port)) {
+        exit 1
+    }
     Start-Process -FilePath "wscript.exe" -ArgumentList "`"$vbsPath`""
 
     $healthUrl = "http://127.0.0.1:${Port}/health"
