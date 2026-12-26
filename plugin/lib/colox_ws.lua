@@ -65,6 +65,7 @@ local byte = string.byte
 local char = string.char
 local concat = table.concat
 local mrandom = math.random
+local coroutine = coroutine or require("coroutine")
 
 -- table of name -> opcode (string keys for the public message objects)
 local opname = {
@@ -228,6 +229,37 @@ local function recv_frame(self)
 end
 
 -------------------------------------------------------------------------------
+-- internal: serialize concurrent copas coroutines writing to the same WS socket
+-- so a partial write of a large JSON frame (e.g. MCP tools/list) can NEVER be
+-- interleaved with 33ms binary mic frames or ping frames.
+local function acquire_send_lock(self)
+  while self._sending do
+    if self.closed then return false end
+    local co = coroutine.running()
+    if co and copas and copas.sleep then
+      self._send_waiters = self._send_waiters or {}
+      self._send_waiters[#self._send_waiters + 1] = co
+      copas.sleep(-1)
+    else
+      break
+    end
+  end
+  if self.closed then return false end
+  self._sending = true
+  return true
+end
+
+local function release_send_lock(self)
+  self._sending = false
+  local q = self._send_waiters
+  if q and #q > 0 then
+    local nxt = table.remove(q, 1)
+    if nxt and copas and copas.wakeup then
+      copas.wakeup(nxt)
+    end
+  end
+end
+
 -- internal: build + send a single masked frame (client side).
 -- returns: true | nil, err
 -------------------------------------------------------------------------------
@@ -262,19 +294,18 @@ local function send_frame(self, fin, op, payload)
   local mask = rand_bytes(4)
   local masked = apply_mask(payload, mask)
 
+  if not acquire_send_lock(self) then
+    return nil, "closed"
+  end
   local ok, serr = copas.send(self.sock, header .. mask .. masked)
   if ok == nil or ok == false then
-    -- Any send failure (timeout included) may follow a PARTIAL write:
-    -- coloX_net.c send() returns nwr+from-1 on a short write and copas.send
-    -- loops resuming from lastIndex, so a 'timeout' leaves the WS framing
-    -- desynchronized. Treat the connection as dead. Return (nil, err) to
-    -- match the documented `ok | nil, err` contract and the net three-state
-    -- convention (recv_n / receive / ws_connect all use nil, not false).
     self.closed = true
     pcall(function() self.sock:close() end)
+    release_send_lock(self)
     if serr == "timeout" then return nil, "timeout" end
     return nil, serr or "closed"
   end
+  release_send_lock(self)
   return true
 end
 
@@ -304,6 +335,15 @@ end
 local function fail_conn(self)
   self.closed = true
   pcall(function() return self.sock:close() end)
+  local q = self._send_waiters
+  if q then
+    while #q > 0 do
+      local nxt = table.remove(q, 1)
+      if nxt and copas and copas.wakeup then
+        copas.wakeup(nxt)
+      end
+    end
+  end
 end
 
 -------------------------------------------------------------------------------

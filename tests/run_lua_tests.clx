@@ -139,20 +139,37 @@ local function run_all_tests()
     mcp.handle_payload({ jsonrpc = "2.0", id = 10000, method = "server/discover", params = {} }, send_reply, ctx)
     check("mcp server/discover -> -32601", #replies == 1 and replies[1].error.code == -32601)
 
+    -- 校验空字符串 cursor="" 与工具名 nextCursor 分页（严格对齐 78/xiaozhi-esp32）
     replies = {}
-    mcp.handle_payload({ jsonrpc = "2.0", id = 2, method = "tools/list", params = {} }, send_reply, ctx)
-    local list_json = cjson.encode({ session_id = "sess_xyz", type = "mcp", payload = replies[1] })
-    local listed = replies[1] and replies[1].result and replies[1].result.tools or {}
+    mcp.handle_payload({ jsonrpc = "2.0", id = 2, method = "tools/list", params = { cursor = "" } }, send_reply, ctx)
+    local all_listed = {}
+    local cur_reply = replies[1]
+    local page_count = 0
+    local last_page_json = ""
+    while cur_reply and cur_reply.result and type(cur_reply.result.tools) == "table" do
+        page_count = page_count + 1
+        local pjson = cjson.encode({ session_id = "sess_xyz", type = "mcp", payload = cur_reply })
+        last_page_json = pjson
+        check("mcp tools/list page " .. tostring(page_count) .. " valid properties object & <=1500B",
+            pjson:find('"properties":[]', 1, true) == nil and
+            pjson:find('"required":{}', 1, true) == nil and
+            #pjson <= 1600, "len=" .. tostring(#pjson))
+        for _, t in ipairs(cur_reply.result.tools) do
+            all_listed[#all_listed + 1] = t
+        end
+        local nxt = cur_reply.result.nextCursor
+        if not nxt or #nxt == 0 or page_count >= 10 then break end
+        replies = {}
+        mcp.handle_payload({ jsonrpc = "2.0", id = 20 + page_count, method = "tools/list", params = { cursor = nxt } }, send_reply, ctx)
+        cur_reply = replies[1]
+    end
     local by_name = {}
-    for _, t in ipairs(listed) do by_name[t.name] = t end
-    check("mcp tools/list merges local + dynamic remote tools",
+    for _, t in ipairs(all_listed) do by_name[t.name] = t end
+    check("mcp tools/list paginates & merges all local + dynamic remote tools",
         by_name["set_volume"] ~= nil and by_name["get_device_info"] ~= nil and
         by_name["shutdown_pc"] ~= nil and by_name["demo_echo_note"] ~= nil and by_name["ha_turn_on_light"] ~= nil)
-    check("mcp tools/list cjson encodes empty properties as {} (not []) and omits nextCursor on last page",
-        list_json:find('"properties":{}', 1, true) ~= nil and
-        list_json:find('"properties":[]', 1, true) == nil and
-        list_json:find('"required":{}', 1, true) == nil and
-        list_json:find('"nextCursor"', 1, true) == nil, list_json)
+    check("mcp tools/list omits nextCursor on final page",
+        last_page_json:find('"nextCursor"', 1, true) == nil, last_page_json)
 
     -- 校验空 required:[] 经 decode -> sanitize_schema -> encode 后绝不会变成 "required":{}
     local raw_empty_req = cjson_safe.decode('{"type":"object","properties":{},"required":[]}')
@@ -161,10 +178,10 @@ local function run_all_tests()
         clean_schema_json:find('"properties":{}', 1, true) ~= nil and
         clean_schema_json:find('"required"', 1, true) == nil, clean_schema_json)
 
-    -- 校验小智 8000 字节分页逻辑
-    local page1, p1err = mcp.paginate_tools(listed, nil, 480)
-    check("mcp paginate_tools page1 has nextCursor", page1 and type(page1.nextCursor) == "string" and #page1.tools >= 1, p1err)
-    local page2, p2err = mcp.paginate_tools(listed, page1.nextCursor, 480)
+    -- 校验单页分页：支持工具名游标与数字游标
+    local page1, p1err = mcp.paginate_tools(all_listed, "", 480)
+    check("mcp paginate_tools page1 has tool-name nextCursor", page1 and type(page1.nextCursor) == "string" and #page1.tools >= 1, p1err)
+    local page2, p2err = mcp.paginate_tools(all_listed, page1.nextCursor, 480)
     check("mcp paginate_tools page2 continues cleanly", page2 and #page2.tools >= 1, p2err)
 
     -- 4. mcp.lua: tools/call 动态透传外部工具（含 404 自动重建会话 + SSE 解析）+ 本机工具

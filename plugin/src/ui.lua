@@ -190,6 +190,9 @@ function xzui_home()
 
     if xz.t0 and (time() - xz.t0) < 0.5 then
         xzui_printc("再按返回退出插件", 192, xzui.pal.warn, 16)
+    elseif type(xz.mcp_diag) == "string" and #xz.mcp_diag > 0 then
+        xzui_printc(xzui_trunc("小智MCP " .. xz.mcp_diag, 188, 8), 192, xzui.pal.dim, 8)
+        xzui_printc(xzui_trunc("MAC " .. tostring(xz.devid or ""), 180, 8), 204, xzui.pal.dim, 8)
     else
         xzui_printc(xzui_trunc("MAC " .. tostring(xz.devid or ""), 180, 8), 196, xzui.pal.dim, 8)
     end

@@ -262,27 +262,18 @@ end
 -- yields to the writing set on timeouts
 -- Note: from and to parameters will be ignored by/for UDP sockets
 function copas.send(client, data, from, to,sendbrokentimeout)
-	local s, err,sent
+	local s, err, sentIdx
 	from = from or 1
 	local lastIndex = from - 1
 
 	repeat
-		s, err, lastIndex = client:send(data, lastIndex + 1, to)
-		-- adds extra corrotine swap
-		-- garantees that high throuput dont take other threads to starvation
-		if (math.random(100) > 90) then
-			_writing_log[client] = sendbrokentimeout or client:timeout() or SEND_BROKEN_TIMEOUT
-			_writing:insert (client)
-			_writing:push (client, coroutine_running())
-			coroutine_yield(true)
-			sendbrokentimeout=_writing_log[client]
-			if not sendbrokentimeout then
-				return nil,'timeout'
-			end
+		s, err, sentIdx = client:send(data, lastIndex + 1, to)
+		if type(sentIdx) == "number" then
+			lastIndex = sentIdx
 		end
 		if s or s==nil then
 			_writing_log[client] = nil
-			return s, err,lastIndex
+			return s, err, lastIndex
 		end
 		_writing_log[client] = sendbrokentimeout or client:timeout() or SEND_BROKEN_TIMEOUT
 		_writing:insert (client)

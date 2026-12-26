@@ -26,7 +26,7 @@ XZ_DEFAULTS = {
     mcp_token = "",            -- Authorization: Bearer <token> / X-Auth-Token
     mcp_timeout = 8,           -- MCP HTTP 请求超时（秒）
     mcp_max_tools = 24,        -- 最多从上游 MCP 拉取的工具数量（保护 ESP32-S3 内存）
-    mcp_list_max_bytes = 7200, -- 单页 tools/list JSON 上限（小智协议硬上限 8000 字节）
+    mcp_list_max_bytes = 1400, -- 单页 tools/list JSON 上限（适配 ESP32 单包 TLS 发送并自动 nextCursor 分页）
 
     -- 内置运行时 Web 配置页 & 局域网 UDP 自动发现端口
     config_http_port = 8080,

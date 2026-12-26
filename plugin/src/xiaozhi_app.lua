@@ -42,6 +42,7 @@ xz = {
     pc_notice = nil,
     pc_notice_t = nil,
     pc_deadline = nil,
+    mcp_diag = nil,
     wake_srv = nil,
     ota_dirty = false,
 }
@@ -303,11 +304,11 @@ function xz_activate_poll()
 end
 
 function xz_send_json(tbl)
-    if not xz.ws or xz.ws:isclosed() then return end
+    if not xz.ws or xz.ws:isclosed() then return nil, "closed" end
     if xz.session_id and tbl.session_id == nil then
         tbl.session_id = xz.session_id
     end
-    xz.ws:send(cjson.encode(tbl), "text")
+    return xz.ws:send(cjson.encode(tbl), "text")
 end
 
 function xz_hello()
@@ -377,15 +378,21 @@ local function xz_handle_mcp(msg)
     if type(msg.payload) ~= "table" then return end
     local sid = msg.session_id or xz.session_id
     mcp.handle_payload(msg.payload, function(reply_payload)
-        xz_send_json({
+        local ok, serr = xz_send_json({
             session_id = sid,
             type = "mcp",
             payload = reply_payload,
         })
+        if not ok then
+            xz.mcp_diag = "ws send ERR:" .. tostring(serr)
+        end
     end, {
         cfg = xz.cfg,
         set_volume = xz_set_volume,
         on_pc_notice = xz_on_pc_notice,
+        on_mcp_event = function(summary)
+            xz.mcp_diag = summary
+        end,
         mcp_client = mcp_client,
     })
 end
@@ -494,8 +501,7 @@ function xz_session_start()
         sock.timeout = 10
         xz.last_rx = time()
         xz_hello()
-        xz.state = "listening"
-        xz_audio_init(16000, 60)
+        -- 保持 connecting 状态直到收到服务端 hello（拿到 session_id 并避免提前刷麦干扰 MCP 握手）
 
         copas.addthread(function()
             while not sock:isclosed() and xz.ws == sock do
@@ -544,6 +550,8 @@ function xz_session_start()
                             -- 严格对齐 COLO PLAY 原厂 16kHz 播放管线与 play_xiaozhi_2D6E83_u2.rom：
                             -- Opus 编码本身采样率无关，16kHz 解码器可直接以原速原调解码 24kHz 下行流；
                             -- 若改为 odrs=24000 会导致 16kHz I2S 播放变慢变粗、声音完全不像 xiaozhi.me 配置音色！
+                            xz_audio_init(16000, 60)
+                            xz.state = "listening"
                             xz_listen_start()
                         elseif mtype == "stt" then
                             xz.thinking = true

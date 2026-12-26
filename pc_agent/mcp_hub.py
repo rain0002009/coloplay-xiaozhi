@@ -1264,6 +1264,7 @@ def create_hub_server(
 
             # 通知类消息（无 id）按 MCP Streamable HTTP 规范返回 202 Accepted
             if req_id is None or method.startswith("notifications/"):
+                LOG.info("MCP %s -> %s (202)", self.client_address[0], method)
                 self._send_empty(202, {"Mcp-Session-Id": in_sid} if in_sid else None)
                 return
 
@@ -1273,6 +1274,7 @@ def create_hub_server(
                 sid = uuid.uuid4().hex
                 with sessions_lock:
                     sessions[sid] = time.monotonic()
+                LOG.info("MCP %s -> initialize (ver=%s, sid=%s)", self.client_address[0], chosen_ver, sid[:8])
                 self._send_json(
                     200,
                     {
@@ -1327,6 +1329,8 @@ def create_hub_server(
                 res: dict[str, Any] = {"tools": page}
                 if offset + page_size < len(all_tools):
                     res["nextCursor"] = str(offset + page_size)
+                tool_names = [str(t.get("name", "")) for t in page]
+                LOG.info("MCP %s -> tools/list (%d tools: %s)", self.client_address[0], len(tool_names), ", ".join(tool_names))
                 self._send_json(200, {"jsonrpc": "2.0", "id": req_id, "result": res}, extra_headers=extra_hdrs)
                 return
 
@@ -1342,8 +1346,11 @@ def create_hub_server(
                     return
                 found, payload = hub.call_tool(tname, targs)
                 if not found:
+                    LOG.info("MCP %s -> tools/call %s -> not found", self.client_address[0], tname)
                     self._send_json(200, {"jsonrpc": "2.0", "id": req_id, "error": payload}, extra_headers=extra_hdrs)
                 else:
+                    is_err = bool(isinstance(payload, dict) and payload.get("isError"))
+                    LOG.info("MCP %s -> tools/call %s -> isError=%s", self.client_address[0], tname, is_err)
                     self._send_json(200, {"jsonrpc": "2.0", "id": req_id, "result": payload}, extra_headers=extra_hdrs)
                 return
 

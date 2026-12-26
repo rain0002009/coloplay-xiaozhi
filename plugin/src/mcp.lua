@@ -130,27 +130,43 @@ function mcp.collect_all_tools(cfg, ctx)
     return merged
 end
 
--- 按字节预算切分单页 tools/list 结果，避免超出小智 8000 字节帧上限；无下一页时省略 nextCursor
+-- 按字节预算切分单页 tools/list 结果（适配 ESP32 单帧安全发送，严格对齐 78/xiaozhi-esp32 nextCursor 语义）
+-- 支持空/nil 游标从第 1 个工具开始，同时兼容工具名游标（xiaozhi-esp32 标准）与数字下标游标；无下一页时省略 nextCursor
 function mcp.paginate_tools(all_tools, cursor, max_bytes)
-    max_bytes = tonumber(max_bytes) or 7200
+    max_bytes = math.min(tonumber(max_bytes) or 1400, 1400)
+    if max_bytes < 256 then max_bytes = tonumber(max_bytes) or 1400 end
     local start_idx = 1
     if cursor ~= nil and cursor ~= "" then
-        local n = tonumber(cursor)
-        if not n or n ~= math.floor(n) or n < 1 or n > #all_tools then
+        local found_idx = nil
+        -- 优先按工具名匹配游标（与 78/xiaozhi-esp32 McpServer::GetToolsList 一致）
+        for i = 1, #all_tools do
+            if all_tools[i] and all_tools[i].name == cursor then
+                found_idx = i
+                break
+            end
+        end
+        -- 向后兼容数字字符串游标
+        if not found_idx then
+            local n = tonumber(cursor)
+            if n and n == math.floor(n) and n >= 1 and n <= #all_tools then
+                found_idx = n
+            end
+        end
+        if not found_idx then
             return nil, "Invalid cursor"
         end
-        start_idx = n
+        start_idx = found_idx
     end
 
     local page = {}
-    local approx_bytes = 256 -- JSON-RPC 外层开销预留
+    local approx_bytes = 160 -- JSON-RPC + session_id 外层包装预留
     local next_cursor = nil
 
     for i = start_idx, #all_tools do
         local item = all_tools[i]
         local item_bytes = #cjson.encode(item) + 2
         if #page > 0 and (approx_bytes + item_bytes) > max_bytes then
-            next_cursor = tostring(i)
+            next_cursor = item.name or tostring(i)
             break
         end
         page[#page + 1] = item
@@ -158,7 +174,7 @@ function mcp.paginate_tools(all_tools, cursor, max_bytes)
     end
 
     local result = { tools = page }
-    if next_cursor then
+    if next_cursor and #next_cursor > 0 then
         result.nextCursor = next_cursor
     end
     return result, nil
@@ -233,7 +249,14 @@ function mcp.handle_payload(payload, send_reply, ctx)
         end
     end
 
+    local function emit_diag(msg)
+        if ctx and ctx.on_mcp_event then
+            pcall(ctx.on_mcp_event, msg)
+        end
+    end
+
     if method == "initialize" then
+        emit_diag("init OK")
         send_reply(make_result_reply(id, {
             protocolVersion = mcp.PROTOCOL_VERSION,
             capabilities = {
@@ -250,11 +273,22 @@ function mcp.handle_payload(payload, send_reply, ctx)
         return true
     elseif method == "tools/list" then
         run_async(function()
+            -- 若后台预探测协程正在拉取远程工具，短暂等待其完成避免并发抢占 mcp_client 状态
+            local client = (ctx and ctx.mcp_client) or mcp_client
+            if client and client.probing and copas and copas.sleep then
+                local wait_end = (time and time() or 0) + 1.5
+                while client.probing and (time and time() or 0) < wait_end do
+                    copas.sleep(0.05)
+                end
+            end
+
             local all_tools = mcp.collect_all_tools(cfg, ctx)
             local page_res, perr = mcp.paginate_tools(all_tools, params.cursor, cfg.mcp_list_max_bytes)
             if not page_res then
+                emit_diag("list ERR:" .. tostring(perr))
                 send_reply(make_error_reply(id, -32602, perr))
             else
+                emit_diag("list->" .. tostring(#page_res.tools) .. "/" .. tostring(#all_tools) .. (page_res.nextCursor and "+" or ""))
                 send_reply(make_result_reply(id, page_res))
             end
         end)
@@ -270,8 +304,10 @@ function mcp.handle_payload(payload, send_reply, ctx)
         local function do_call()
             local ok, result_text = mcp.execute_tool(tool_name, tool_args, ctx)
             if ok == nil then
+                emit_diag("call " .. tool_name .. " ERR")
                 send_reply(make_error_reply(id, -32602, result_text))
             else
+                emit_diag("call " .. tool_name .. (ok and " OK" or " FAIL"))
                 send_reply(make_tool_result(id, result_text, not ok))
             end
         end

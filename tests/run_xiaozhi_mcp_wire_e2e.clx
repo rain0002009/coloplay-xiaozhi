@@ -1,0 +1,47 @@
+coloX-4
+version 14
+name:ws_mcp_wire_e2e
+author:coloplay-xiaozhi
+desc:Real WebSocket + real MCP Hub full wire-JSON E2E test in ColoX Lua 5.4 VM
+
+__lua__
+
+usemod('net')
+usemod('mic')
+
+#include ../plugin/lib/colox_net.lua
+#include ../plugin/lib/colox_ws.lua
+#include ../plugin/src/config.lua
+#include ../plugin/src/lan_http.lua
+#include ../plugin/src/mcp_client.lua
+#include ../plugin/src/mcp.lua
+#include ../plugin/src/config_web.lua
+#include ../plugin/src/ui.lua
+#include ../plugin/src/xiaozhi_app.lua
+
+local orig_init = _init
+local orig_update = _update
+local orig_draw = _draw
+
+function _init()
+    orig_init()
+    local arg = stat and stat(6) or ""
+    local ws_port, hub_port, tok = tostring(arg):match("^(%d+),(%d+),(.+)$")
+    xz.cfg.direct_ws_url = "ws://127.0.0.1:" .. tostring(ws_port) .. "/xiaozhi/v1/"
+    xz.cfg.direct_ws_token = "ws_test_tok"
+    xz.cfg.mcp_url = "http://127.0.0.1:" .. tostring(hub_port) .. "/mcp"
+    xz.cfg.mcp_token = tok or ""
+    xz.cfg.mcp_timeout = 5
+    xz.cfg.mcp_list_max_bytes = 1400
+    xz_ota()
+    printh("WIRE_E2E_STARTING ws=" .. tostring(ws_port) .. " hub=" .. tostring(hub_port))
+    xz_session_start()
+end
+
+function _update()
+    orig_update()
+end
+
+function _draw()
+    orig_draw()
+end
