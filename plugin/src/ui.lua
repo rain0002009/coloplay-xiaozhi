@@ -71,7 +71,7 @@ end
 function xzui_trunc(s, maxw, sz)
     s = tostring(s or "")
     if xzui_measure(s, sz) <= maxw then return s end
-    local ell = "…"
+    local ell = "..."
     local limit = maxw - xzui_measure(ell, sz)
     local out = ""
     for p, _ in utf8.codes(s) do
@@ -141,7 +141,7 @@ end
 
 function xzui_home()
     cls(xzui.pal.bg)
-    xzui_printc("小智 AI · MCP", 22, xzui.pal.txt, 16)
+    xzui_printc("小智 AI + MCP", 22, xzui.pal.txt, 16)
 
     local r = 28 + math.floor(math.sin(xzui.anim * 0.15) * 4)
     local ring_col = (xz.state == "error") and xzui.pal.warn or xzui.pal.acnt
@@ -267,13 +267,13 @@ end
 function xzui_chat()
     cls(xzui.pal.bg)
 
-    local status_txt = "聆听中·请说话"
+    local status_txt = "聆听中-请说话"
     local status_col = xzui.pal.acnt
     if xz.state == "connecting" then
         status_txt = "连接中..."
         status_col = xzui.pal.dim
     elseif xz.state == "speaking" then
-        status_txt = "回答中·可打断"
+        status_txt = "回答中-可打断"
         status_col = xzui.pal.warn
     elseif xz.thinking then
         status_txt = "思考中..."
