@@ -1,12 +1,4 @@
-"""ColoX Lua 插件编译、ROM 完整性检查与 MCP 协议单元测试。
-
-当环境变量 COLOX_TOOL 或本地 tools/coloXtool_win32/coloXtool.exe 存在时：
-  1. 使用官方 coloXtool.exe -b 编译 plugin/play_xiaozhi_pc.clx，校验 coloX-4 ROM 头、
-     zlib 压缩 Lua 5.4 字节码结构以及体积上限（< 74 KB）。
-  2. 在无窗口 SDL 虚拟驱动（SDL_VIDEODRIVER=dummy / SDL_AUDIODRIVER=dummy）下运行
-     tests/run_lua_tests.clx，直接用真实 ColoX Lua 5.4 VM 验证 lan_http、pc_control、
-     mcp.lua 的全部 JSON-RPC 2.0 行为。
-"""
+"""ColoX Lua 插件编译、ROM 完整性检查与无窗口 Lua 5.4 VM 单元测试。"""
 
 from __future__ import annotations
 
@@ -45,14 +37,14 @@ class TestPluginStaticIntegrity(unittest.TestCase):
                 rel = line[len("#include ") :].strip()
                 target = PLUGIN_DIR / rel
                 self.assertTrue(target.is_file(), f"#include 目标不存在: {rel}")
-                # 确认均为合法 UTF-8
                 target.read_text(encoding="utf-8")
                 includes.append(rel)
 
         self.assertIn("lib/colox_net.lua", includes)
         self.assertIn("lib/colox_ws.lua", includes)
+        self.assertIn("src/mcp_client.lua", includes)
         self.assertIn("src/mcp.lua", includes)
-        self.assertIn("src/pc_control.lua", includes)
+        self.assertIn("src/config_web.lua", includes)
         self.assertIn("src/xiaozhi_app.lua", includes)
 
 
@@ -81,7 +73,6 @@ class TestColoXCompileAndLuaRuntime(unittest.TestCase):
                 timeout=20,
                 check=False,
             )
-            # 清理 coloXtool 在源目录顺带产出的 .clx.rom
             sidecar = PLUGIN_DIR / "play_xiaozhi_pc.clx.rom"
             if sidecar.exists():
                 sidecar.unlink()
@@ -89,7 +80,6 @@ class TestColoXCompileAndLuaRuntime(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, f"编译失败:\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}")
             self.assertTrue(out_rom.is_file(), "未生成 .rom 文件")
             rom_bytes = out_rom.read_bytes()
-            # 校验 coloX-4 ROM 头与体积限制（< 74 KB）
             self.assertTrue(rom_bytes.startswith(b"coloX-4\x00"))
             self.assertLess(len(rom_bytes), 74 * 1024, f"ROM 体积超出 coloX-4 上限: {len(rom_bytes)}")
 

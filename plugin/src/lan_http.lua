@@ -1,10 +1,10 @@
 -------------------------------------------------------------------------------
--- lan_http.lua — 面向 Copas 协程的轻量级局域网 HTTP/1.1 客户端
+-- lan_http.lua — 面向 Copas 协程的轻量级 HTTP/1.1 客户端（支持 http/https/chunked/SSE）
 --
 -- 设计目标：
--- - 体积小（无需引入 30KB 的 colox_http.lua），避免超出 coloX-4 (~74KB) ROM 上限
--- - 在 copas 协程内非阻塞运行，适合在 MCP tools/call 期间请求局域网 PC 关机服务
--- - 支持纯 IP / 域名、自定义请求头、Content-Length 与 chunked 响应读取、可注入 transport 便于单测
+-- - 体积小，适配 coloX-4 (~74KB) ROM 上限，不依赖 30KB 的 colox_http.lua
+-- - 支持标准 MCP Streamable HTTP 所需的 POST/DELETE、自定义头、Mcp-Session-Id、
+--   Transfer-Encoding: chunked 以及 text/event-stream (SSE) JSON-RPC 提取
 -------------------------------------------------------------------------------
 
 lan_http = {}
@@ -14,14 +14,16 @@ local function trim(s)
     return (s:gsub("^%s+", ""):gsub("%s+$", ""))
 end
 
--- 解析 http://host[:port][/path[?query]]
+-- 解析 http:// 或 https:// URL
 function lan_http.parse_url(url)
     if type(url) ~= "string" then return nil, "invalid url" end
-    local scheme, host, port_str, path = url:match("^([Hh][Tt][Tt][Pp])://([^/:]+)(:?%d*)(.*)$")
+    local scheme, host, port_str, path = url:match("^([Hh][Tt][Tt][Pp][Ss]?)://([^/:]+)(:?%d*)(.*)$")
     if not scheme or not host then
-        return nil, "only http:// is supported"
+        return nil, "only http:// and https:// are supported"
     end
-    local port = 80
+    scheme = scheme:lower()
+    local default_port = (scheme == "https") and 443 or 80
+    local port = default_port
     if port_str and #port_str > 1 then
         port = tonumber(port_str:sub(2))
         if not port or port < 1 or port > 65535 then
@@ -32,18 +34,20 @@ function lan_http.parse_url(url)
         path = "/"
     end
     return {
-        scheme = scheme:lower(),
+        scheme = scheme,
+        secure = (scheme == "https"),
         host = host,
         port = port,
         path = path,
     }
 end
 
--- 构造 HTTP/1.1 请求报文（纯函数，便于单元测试）
-function lan_http.build_request(method, host, port, path, headers, body)
+-- 构造 HTTP/1.1 请求报文（纯函数，便于单测）
+function lan_http.build_request(method, host, port, path, headers, body, secure)
     method = (method or "GET"):upper()
     body = body or ""
-    local host_hdr = (port == 80) and host or (host .. ":" .. tostring(port))
+    local default_port = secure and 443 or 80
+    local host_hdr = (port == default_port) and host or (host .. ":" .. tostring(port))
     local lines = {
         method .. " " .. (path or "/") .. " HTTP/1.1",
         "Host: " .. host_hdr,
@@ -65,16 +69,81 @@ function lan_http.build_request(method, host, port, path, headers, body)
     return table.concat(lines, "\r\n") .. "\r\n\r\n" .. body
 end
 
+-- 从 SSE (text/event-stream) 响应体中提取最后一条包含 result/error 的 JSON-RPC 对象字符串
+function lan_http.extract_sse_json(raw)
+    if type(raw) ~= "string" then return nil end
+    local last_json = nil
+    local buf = {}
+
+    local function flush()
+        if #buf == 0 then return end
+        local payload = trim(table.concat(buf, "\n"))
+        buf = {}
+        if #payload > 0 and payload ~= "[DONE]" then
+            local obj = cjson_safe and cjson_safe.decode(payload) or nil
+            if type(obj) == "table" and (obj.result ~= nil or obj.error ~= nil) then
+                last_json = payload
+            end
+        end
+    end
+
+    for line in (raw .. "\n"):gmatch("([^\r\n]*)\r?\n") do
+        if line:sub(1, 5) == "data:" then
+            buf[#buf + 1] = trim(line:sub(6))
+        elseif line == "" then
+            flush()
+        end
+    end
+    flush()
+    return last_json
+end
+
+-- 解码 Transfer-Encoding: chunked 响应体
+local function read_chunked_body(sock, timeout)
+    local chunks = {}
+    local total = 0
+    local max_bytes = 65536
+    while true do
+        local sz_line, err = copas.receive(sock, "*l", nil, timeout)
+        if not sz_line then return nil, "chunk size read failed: " .. tostring(err) end
+        local hex = sz_line:match("^%s*([%da-fA-F]+)")
+        local sz = hex and tonumber(hex, 16) or nil
+        if not sz then return nil, "invalid chunk size" end
+        if sz == 0 then
+            -- 读取尾部空行
+            copas.receive(sock, "*l", nil, timeout)
+            break
+        end
+        if total + sz > max_bytes then
+            return nil, "response too large"
+        end
+        local data, derr, partial = copas.receive(sock, sz, nil, timeout)
+        local piece = data or partial or ""
+        if #piece < sz then
+            return nil, "chunk body truncated: " .. tostring(derr)
+        end
+        chunks[#chunks + 1] = piece
+        total = total + #piece
+        copas.receive(sock, "*l", nil, timeout) -- CRLF
+    end
+    return table.concat(chunks)
+end
+
 -- 发起 HTTP/1.1 请求（必须在 copas 协程中调用）
--- opts: { method="POST", url="http://...", headers={...}, body="...", timeout=5 }
+-- opts: { method="POST", url="http://...", headers={...}, body="...", timeout=8 }
 -- 返回: { status=200, headers={...}, body="..." } | nil, err
 function lan_http.request(opts)
     if type(opts) ~= "table" then return nil, "invalid opts" end
     local parsed, perr = lan_http.parse_url(opts.url)
     if not parsed then return nil, perr end
 
-    local timeout = tonumber(opts.timeout) or 5
-    local sock, cerr = net_connect("tcp", parsed.host, parsed.port)
+    local timeout = tonumber(opts.timeout) or 8
+    local sock, cerr
+    if parsed.secure then
+        sock, cerr = net_connect("tcp", parsed.host, parsed.port, 1, true)
+    else
+        sock, cerr = net_connect("tcp", parsed.host, parsed.port)
+    end
     if not sock then
         return nil, "connect failed: " .. tostring(cerr)
     end
@@ -85,7 +154,8 @@ function lan_http.request(opts)
         parsed.port,
         parsed.path,
         opts.headers,
-        opts.body
+        opts.body,
+        parsed.secure
     )
 
     local ok, serr = copas.send(sock, raw_req, 1, #raw_req, timeout)
@@ -94,7 +164,6 @@ function lan_http.request(opts)
         return nil, "send failed: " .. tostring(serr)
     end
 
-    -- 读取状态行
     local status_line, rerr = copas.receive(sock, "*l", nil, timeout)
     if not status_line then
         pcall(function() sock:close() end)
@@ -107,7 +176,6 @@ function lan_http.request(opts)
         return nil, "bad status line: " .. tostring(status_line)
     end
 
-    -- 读取响应头
     local resp_headers = {}
     while true do
         local line, herr = copas.receive(sock, "*l", nil, timeout)
@@ -122,24 +190,38 @@ function lan_http.request(opts)
         end
     end
 
-    -- 读取响应体
     local body = ""
+    local te = (resp_headers["transfer-encoding"] or ""):lower()
     local cl = tonumber(resp_headers["content-length"])
-    if cl and cl > 0 then
+    if status == 204 or status == 202 and cl == 0 then
+        body = ""
+    elseif te:find("chunked", 1, true) then
+        local cbody, cerr2 = read_chunked_body(sock, timeout)
+        if not cbody then
+            pcall(function() sock:close() end)
+            return nil, cerr2
+        end
+        body = cbody
+    elseif cl and cl > 0 then
+        if cl > 65536 then
+            pcall(function() sock:close() end)
+            return nil, "response too large"
+        end
         local data, berr, partial = copas.receive(sock, cl, nil, timeout)
         body = data or partial or ""
         if not data and #body == 0 and berr ~= "closed" then
             pcall(function() sock:close() end)
             return nil, "body read failed: " .. tostring(berr)
         end
-    elseif cl == nil then
+    elseif cl == nil and status ~= 202 then
         local chunks = {}
-        while true do
-            local data, berr, partial = copas.receivePartial(sock, 2048, nil, timeout)
-            if data and #data > 0 then
-                chunks[#chunks + 1] = data
-            elseif partial and #partial > 0 then
-                chunks[#chunks + 1] = partial
+        local total = 0
+        while total < 65536 do
+            local data, _, partial = copas.receivePartial(sock, 2048, nil, timeout)
+            local piece = data or partial
+            if piece and #piece > 0 then
+                chunks[#chunks + 1] = piece
+                total = total + #piece
             end
             if not data then break end
         end

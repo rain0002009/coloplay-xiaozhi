@@ -1,8 +1,35 @@
 {
   "host": "0.0.0.0",
   "port": 18765,
+  "discovery_port": 18767,
   "token": "CHANGE_ME_TO_A_RANDOM_SECRET",
   "default_delay_seconds": 5,
   "lan_only": true,
-  "dry_run": false
+  "dry_run": false,
+  "builtin_tools": {
+    "power_control": {
+      "enabled": true
+    }
+  },
+  "mcpServers": {
+    "example_stdio_filesystem": {
+      "enabled": false,
+      "transport": "stdio",
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "D:/notes"],
+      "env": {},
+      "tool_prefix": "fs_",
+      "timeout": 15
+    },
+    "example_http_upstream": {
+      "enabled": false,
+      "transport": "http",
+      "url": "http://192.168.1.50:8123/mcp",
+      "headers": {
+        "Authorization": "Bearer YOUR_UPSTREAM_TOKEN"
+      },
+      "tool_prefix": "remote_",
+      "timeout": 15
+    }
+  }
 }

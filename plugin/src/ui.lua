@@ -2,10 +2,10 @@
 -- ui.lua — COLO PLAY 240×240 圆屏 UI（coloX-4 调色板模式）
 --
 -- 页面：
--- - 首页 (boot / ota / ready / error)：呼吸光球、状态提示、电脑代理 IP、设备 MAC
+-- - 首页 (boot / ota / ready / error)：呼吸光球、状态提示、MCP 状态、操作提示
+-- - 配置页 (config)：内置 Web 配置地址 http://<设备IP>:8080、局域网发现结果与一键应用
 -- - 激活页 (activate)：6 位 xiaozhi.me 激活码卡片、绑定轮询动画
--- - 对话页 (connecting / listening / speaking)：状态胶囊、电脑关机倒计时警示条、中英混排自动换行气泡
--- - 顶部/底部覆盖层：旋钮音量调节条
+-- - 对话页 (connecting / listening / speaking)：状态胶囊、倒计时提示条、中英自动换行气泡
 -------------------------------------------------------------------------------
 
 xzui = {
@@ -45,7 +45,7 @@ function xzui_measure(s, sz)
                 i = i + 4
             end
         else
-            w = w + (sz >= 16 and 8 or 8)
+            w = w + 8
             i = i + 1
         end
     end
@@ -118,7 +118,6 @@ function xz_ui_add(who, text)
     end
 end
 
--- 绘制关机倒计时 / PC 通知浮条
 local function xzui_draw_pc_banner()
     if not xz.pc_notice or #xz.pc_notice == 0 then return end
     local now = time()
@@ -142,39 +141,72 @@ end
 
 function xzui_home()
     cls(xzui.pal.bg)
-    xzui_printc("小智 AI · 控电脑", 24, xzui.pal.txt, 16)
+    xzui_printc("小智 AI · MCP", 22, xzui.pal.txt, 16)
 
-    -- 呼吸圆环
-    local r = 30 + math.floor(math.sin(xzui.anim * 0.15) * 4)
+    local r = 28 + math.floor(math.sin(xzui.anim * 0.15) * 4)
     local ring_col = (xz.state == "error") and xzui.pal.warn or xzui.pal.acnt
-    circ(120, 102, r + 6, xzui.pal.card)
-    circ(120, 102, r, ring_col)
-    circfill(120, 102, 22, xzui.pal.card)
+    circ(120, 96, r + 6, xzui.pal.card)
+    circ(120, 96, r, ring_col)
+    circfill(120, 96, 20, xzui.pal.card)
 
-    -- 麦克风简笔图标
-    rectfill(116, 91, 124, 105, ring_col)
-    line(112, 104, 112, 108, ring_col)
-    line(128, 104, 128, 108, ring_col)
-    line(112, 108, 128, 108, ring_col)
-    line(120, 108, 120, 114, ring_col)
+    rectfill(116, 86, 124, 99, ring_col)
+    line(112, 98, 112, 102, ring_col)
+    line(128, 98, 128, 102, ring_col)
+    line(112, 102, 128, 102, ring_col)
+    line(120, 102, 120, 108, ring_col)
 
-    -- 状态文字
     if xz.state == "ready" then
-        xzui_printc("按确认键开始对话", 150, xzui.pal.txt, 16)
+        xzui_printc("确认:对话  左键:配置", 142, xzui.pal.txt, 16)
     elseif xz.state == "connecting" then
-        xzui_printc("连接小智中...", 150, xzui.pal.acnt, 16)
+        xzui_printc("连接小智中...", 142, xzui.pal.acnt, 16)
     elseif xz.state == "ota" or xz.state == "boot" then
-        xzui_printc("正在获取配置...", 150, xzui.pal.dim, 16)
+        xzui_printc("正在获取配置...", 142, xzui.pal.dim, 16)
     elseif xz.state == "error" then
-        xzui_printc(xzui_trunc("出错: " .. tostring(xz.err or ""), 200, 16), 150, xzui.pal.warn, 16)
+        xzui_printc(xzui_trunc("出错: " .. tostring(xz.err or ""), 200, 16), 142, xzui.pal.warn, 16)
     end
 
-    -- 显示 PC 代理配置状态 & 设备 MAC
-    local pc_hint = (xz.cfg and xz.cfg.pc_host and #xz.cfg.pc_host > 0)
-        and ("PC " .. xz.cfg.pc_host)
-        or "PC 未配置"
-    xzui_printc(xzui_trunc(pc_hint, 180, 16), 178, xzui.pal.dim, 16)
-    xzui_printc(xzui_trunc(xz.devid or "", 170, 8), 204, xzui.pal.dim, 8)
+    local mcp_hint = (xz.cfg and type(xz.cfg.mcp_url) == "string" and #xz.cfg.mcp_url > 0)
+        and ("MCP " .. xz.cfg.mcp_url:gsub("^https?://", ""))
+        or "MCP 未配置(按左键)"
+    xzui_printc(xzui_trunc(mcp_hint, 184, 16), 168, xzui.pal.dim, 16)
+    xzui_printc(xzui_trunc(xz.devid or "", 170, 8), 196, xzui.pal.dim, 8)
+end
+
+-- 运行时配置模式页面：展示浏览器访问地址 + 局域网自动发现结果
+function xzui_config()
+    cls(xzui.pal.bg)
+    xzui_printc("插件配置模式", 18, xzui.pal.acnt, 16)
+    xzui_printc("浏览器打开以下地址", 42, xzui.pal.dim, 16)
+
+    local url = "http://" .. cfgweb.get_device_ip() .. ":" .. tostring(cfgweb.port)
+    rectfill(18, 64, 222, 92, xzui.pal.card)
+    rect(18, 64, 222, 92, xzui.pal.acnt)
+    xzui_printc(xzui_trunc(url, 196, 8), 74, xzui.pal.txt, 8)
+
+    -- 当前 MCP 配置摘要
+    local cur = (xz.cfg and type(xz.cfg.mcp_url) == "string" and #xz.cfg.mcp_url > 0)
+        and xz.cfg.mcp_url:gsub("^https?://", "")
+        or "(未配置 MCP 地址)"
+    xzui_printc(xzui_trunc("当前:" .. cur, 196, 16), 102, xzui.pal.txt, 16)
+
+    -- 局域网自动发现状态
+    local hub = cfgweb.discovered and cfgweb.discovered[1] or nil
+    if cfgweb.scanning then
+        local dots = string.rep(".", (math.floor(xzui.anim / 10) % 3) + 1)
+        xzui_printc("扫描局域网 Hub" .. dots, 130, xzui.pal.acnt, 16)
+    elseif hub then
+        rectfill(24, 126, 216, 166, xzui.pal.card)
+        xzui_printc(xzui_trunc("发现: " .. hub.name, 180, 16), 130, xzui.pal.acnt, 16)
+        xzui_printc(xzui_trunc(hub.host .. ":" .. tostring(hub.port), 180, 8), 152, xzui.pal.txt, 8)
+    else
+        xzui_printc(xzui_trunc(cfgweb.status_msg or "未发现局域网 Hub", 190, 16), 134, xzui.pal.dim, 16)
+    end
+
+    if hub then
+        xzui_printc("确认:应用发现  返回:退出", 178, xzui.pal.txt, 16)
+    else
+        xzui_printc("确认:重扫  返回:退出", 178, xzui.pal.dim, 16)
+    end
 end
 
 function xzui_activate()
@@ -196,7 +228,6 @@ end
 function xzui_chat()
     cls(xzui.pal.bg)
 
-    -- 顶部状态栏
     local status_txt = "聆听中·请说话"
     local status_col = xzui.pal.acnt
     if xz.state == "connecting" then
@@ -214,10 +245,8 @@ function xzui_chat()
     circfill(52, 20, pulse, status_col)
     xzui_print(status_txt, 66, 12, status_col, 16)
 
-    -- 可选关机倒计时浮条
     xzui_draw_pc_banner()
 
-    -- 自底向上绘制最近消息气泡（适配 240×240 圆屏安全边距）
     local top_y = (xz.pc_notice and #xz.pc_notice > 0) and 58 or 38
     local cur_y = 212
     for idx = #xz.msgs, 1, -1 do
@@ -258,7 +287,9 @@ end
 
 function xz_ui_draw()
     xzui.anim = xzui.anim + 1
-    if xz.state == "activate" then
+    if xz.state == "config" then
+        xzui_config()
+    elseif xz.state == "activate" then
         xzui_activate()
     elseif xz.state == "ready" or xz.state == "ota" or xz.state == "boot" or xz.state == "error" then
         xzui_home()
@@ -266,7 +297,6 @@ function xz_ui_draw()
         xzui_chat()
     end
 
-    -- 音量调节浮层（持续 1.5 秒）
     if xz.vol_t and (time() - xz.vol_t) < 1.5 then
         local v = xz.vol or 60
         local fill_w = math.floor(120 * v / 70)

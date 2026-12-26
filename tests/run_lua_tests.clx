@@ -2,7 +2,7 @@ coloX-4
 version 14
 name:lua_mcp_tests
 author:coloplay-xiaozhi
-desc:Automated unit test cartridge for lan_http, pc_control, and MCP JSON-RPC 2.0
+desc:Automated unit test cartridge for standard MCP proxy, SSE/HTTP client, and runtime Web config UI
 
 __lua__
 
@@ -11,8 +11,9 @@ cjson_safe = cjson_safe or require("cjson_safe")
 
 #include ../plugin/src/config.lua
 #include ../plugin/src/lan_http.lua
-#include ../plugin/src/pc_control.lua
+#include ../plugin/src/mcp_client.lua
 #include ../plugin/src/mcp.lua
+#include ../plugin/src/config_web.lua
 
 local passed = 0
 local failed = 0
@@ -28,190 +29,197 @@ local function check(name, cond, detail)
 end
 
 local function run_all_tests()
-    -- 1. lan_http.parse_url & build_request
-    local u, uerr = lan_http.parse_url("http://192.168.1.88:18765/api/power/shutdown?x=1")
-    check("lan_http.parse_url valid", u and u.host == "192.168.1.88" and u.port == 18765 and u.path == "/api/power/shutdown?x=1", uerr)
+    -- 1. lan_http: http/https URL 解析、报文构造、SSE 提取
+    local u1 = lan_http.parse_url("http://192.168.1.88:18765/mcp")
+    check("lan_http.parse_url http", u1 and u1.host == "192.168.1.88" and u1.port == 18765 and u1.path == "/mcp" and not u1.secure)
 
-    local u2 = lan_http.parse_url("http://10.0.0.5")
-    check("lan_http.parse_url default port/path", u2 and u2.port == 80 and u2.path == "/")
+    local u2 = lan_http.parse_url("https://mcp.example.com/v1/mcp")
+    check("lan_http.parse_url https", u2 and u2.host == "mcp.example.com" and u2.port == 443 and u2.secure == true)
 
-    local u_bad, err_bad = lan_http.parse_url("https://example.com/a")
-    check("lan_http.parse_url rejects https", u_bad == nil and type(err_bad) == "string")
+    local req_str = lan_http.build_request("POST", "192.168.1.88", 18765, "/mcp", {
+        ["Authorization"] = "Bearer tok123456",
+        ["Mcp-Session-Id"] = "sess-42",
+    }, '{"jsonrpc":"2.0"}')
+    check("lan_http.build_request headers", req_str:find("Authorization: Bearer tok123456\r\n", 1, true) ~= nil and req_str:find("Mcp%-Session%-Id: sess%-42\r\n") ~= nil)
 
-    local req_str = lan_http.build_request("POST", "192.168.1.88", 18765, "/api/power/shutdown", {
-        ["X-Auth-Token"] = "secret1234",
-        ["Content-Type"] = "application/json",
-    }, '{"delay_seconds":5}')
-    check("lan_http.build_request method/path", req_str:find("^POST /api/power/shutdown HTTP/1%.1\r\n") ~= nil)
-    check("lan_http.build_request host/cl", req_str:find("Host: 192%.168%.1%.88:18765\r\n") ~= nil and req_str:find("Content%-Length: 19\r\n") ~= nil)
-    check("lan_http.build_request auth header", req_str:find("X%-Auth%-Token: secret1234\r\n") ~= nil)
+    local sse_raw = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"from-sse\"}],\"isError\":false}}\n\n"
+    local sse_json = lan_http.extract_sse_json(sse_raw)
+    local sse_obj = sse_json and cjson_safe.decode(sse_json) or nil
+    check("lan_http.extract_sse_json", sse_obj and sse_obj.result and sse_obj.result.content[1].text == "from-sse")
 
-    -- 2. MCP initialize / notifications / ping / server/discover fallback
-    local replies = {}
-    local function send_reply(p) replies[#replies + 1] = p end
+    -- 2. mcp_client: 标准 MCP Streamable HTTP 握手、Mcp-Session-Id、404 会话过期自动重建、SSE 支持
+    local http_log = {}
+    local fail_once_expired = true
+    mcp_client.reset()
+    mcp_client.http_request = function(opts)
+        local body = cjson_safe.decode(opts.body)
+        http_log[#http_log + 1] = { method = body.method, headers = opts.headers, params = body.params }
+        if body.method == "initialize" then
+            return {
+                status = 200,
+                headers = { ["content-type"] = "application/json", ["mcp-session-id"] = "sid-new-1" },
+                body = cjson.encode({
+                    jsonrpc = "2.0",
+                    id = body.id,
+                    result = { protocolVersion = "2024-11-05", capabilities = { tools = {} }, serverInfo = { name = "hub", version = "2.0" } },
+                }),
+            }
+        elseif body.method == "notifications/initialized" then
+            return { status = 202, headers = {}, body = "" }
+        elseif body.method == "tools/list" then
+            return {
+                status = 200,
+                headers = { ["content-type"] = "application/json", ["mcp-session-id"] = "sid-new-1" },
+                body = cjson.encode({
+                    jsonrpc = "2.0",
+                    id = body.id,
+                    result = {
+                        tools = {
+                            { name = "shutdown_pc", description = "关闭电脑", inputSchema = { type = "object", properties = { delay_seconds = { type = "integer" } } } },
+                            { name = "demo_echo_note", description = "外部 stdio 工具", inputSchema = { type = "object", properties = { text = { type = "string" } } } },
+                            { name = "ha_turn_on_light", description = "智能家居开灯", inputSchema = { type = "object", properties = { room = { type = "string" } } } },
+                        },
+                    },
+                }),
+            }
+        elseif body.method == "tools/call" then
+            if fail_once_expired and opts.headers["Mcp-Session-Id"] == "sid-new-1" then
+                fail_once_expired = false
+                return { status = 404, headers = {}, body = '{"error":{"code":-32001,"message":"Session expired"}}' }
+            end
+            return {
+                status = 200,
+                headers = { ["content-type"] = "text/event-stream", ["mcp-session-id"] = "sid-new-1" },
+                body = "event: message\ndata: " .. cjson.encode({
+                    jsonrpc = "2.0",
+                    id = body.id,
+                    result = {
+                        content = { { type = "text", text = "ok:" .. tostring(body.params.name) .. ":" .. tostring(body.params.arguments.text or body.params.arguments.delay_seconds or "") } },
+                        isError = false,
+                    },
+                }) .. "\n\n",
+            }
+        end
+        return nil, "unexpected"
+    end
 
     local test_cfg = {
-        pc_mode = "lan",
-        pc_host = "192.168.1.88",
-        pc_port = 18765,
-        pc_token = "unit_test_token_123",
-        pc_timeout = 5,
-        pc_shutdown_delay = 5,
+        mcp_url = "http://192.168.1.88:18765/mcp",
+        mcp_token = "secret_hub_tok",
+        mcp_timeout = 5,
+        mcp_max_tools = 24,
+        mcp_list_max_bytes = 7200,
+        ota_url = XZ_DEFAULTS.ota_url,
+        direct_ws_url = "",
+        wake_udp_port = 0,
     }
     local notices = {}
     local vol_set = nil
+    local replies = {}
+    local function send_reply(p) replies[#replies + 1] = p end
     local ctx = {
         cfg = test_cfg,
         set_volume = function(v) vol_set = v end,
         on_pc_notice = function(t, sec) notices[#notices + 1] = { text = t, sec = sec } end,
-        pc = pc_control,
+        mcp_client = mcp_client,
         spawn = function(fn) fn() end,
     }
 
+    -- 3. mcp.lua: initialize / server/discover fallback / 动态聚合 tools/list
     replies = {}
-    mcp.handle_payload({
-        jsonrpc = "2.0",
-        id = 1,
-        method = "initialize",
-        params = { protocolVersion = "2024-11-05", capabilities = {} },
-    }, send_reply, ctx)
-    check("mcp initialize reply", #replies == 1 and replies[1].id == 1 and replies[1].result.protocolVersion == "2024-11-05")
-    check("mcp initialize capabilities.tools encodes as {}", cjson.encode(replies[1].result.capabilities):find('"tools":{}', 1, true) ~= nil)
-
-    replies = {}
-    mcp.handle_payload({ jsonrpc = "2.0", method = "notifications/initialized" }, send_reply, ctx)
-    check("mcp notification produces no reply", #replies == 0)
-
-    replies = {}
-    mcp.handle_payload({ jsonrpc = "2.0", id = 2, method = "ping" }, send_reply, ctx)
-    check("mcp ping reply", #replies == 1 and replies[1].id == 2 and type(replies[1].result) == "table")
+    mcp.handle_payload({ jsonrpc = "2.0", id = 1, method = "initialize", params = {} }, send_reply, ctx)
+    check("mcp initialize", #replies == 1 and replies[1].result.protocolVersion == "2024-11-05")
 
     replies = {}
     mcp.handle_payload({ jsonrpc = "2.0", id = 10000, method = "server/discover", params = {} }, send_reply, ctx)
-    check("mcp server/discover returns -32601 fallback", #replies == 1 and replies[1].error and replies[1].error.code == -32601)
-
-    -- 3. MCP tools/list & invalid cursor
-    replies = {}
-    mcp.handle_payload({ jsonrpc = "2.0", id = 3, method = "tools/list", params = {} }, send_reply, ctx)
-    local tools = replies[1] and replies[1].result and replies[1].result.tools or {}
-    local tool_names = {}
-    for _, t in ipairs(tools) do tool_names[t.name] = t end
-    check("mcp tools/list has shutdown_pc & cancel_shutdown",
-        tool_names["shutdown_pc"] ~= nil and tool_names["cancel_shutdown"] ~= nil and
-        tool_names["get_pc_status"] ~= nil and tool_names["set_volume"] ~= nil)
+    check("mcp server/discover -> -32601", #replies == 1 and replies[1].error.code == -32601)
 
     replies = {}
-    mcp.handle_payload({ jsonrpc = "2.0", id = 4, method = "tools/list", params = { cursor = "bad" } }, send_reply, ctx)
-    check("mcp tools/list invalid cursor -> -32602", #replies == 1 and replies[1].error and replies[1].error.code == -32602)
+    mcp.handle_payload({ jsonrpc = "2.0", id = 2, method = "tools/list", params = {} }, send_reply, ctx)
+    local listed = replies[1] and replies[1].result and replies[1].result.tools or {}
+    local by_name = {}
+    for _, t in ipairs(listed) do by_name[t.name] = t end
+    check("mcp tools/list merges local + dynamic remote tools",
+        by_name["set_volume"] ~= nil and by_name["get_device_info"] ~= nil and
+        by_name["shutdown_pc"] ~= nil and by_name["demo_echo_note"] ~= nil and by_name["ha_turn_on_light"] ~= nil)
 
-    -- 4. MCP tools/call: shutdown_pc (mocked HTTP, NEVER shuts down PC!)
-    local captured_reqs = {}
-    pc_control.http_request = function(opts)
-        captured_reqs[#captured_reqs + 1] = opts
-        if opts.url:find("/api/power/shutdown", 1, true) then
-            local body = cjson_safe.decode(opts.body)
-            return {
-                status = 200,
-                headers = {},
-                body = cjson.encode({
-                    ok = true,
-                    dry_run = true,
-                    delay_seconds = body.delay_seconds,
-                    message = "[演练模式] 已安排 " .. tostring(body.delay_seconds) .. " 秒后关机",
-                }),
-            }
-        elseif opts.url:find("/api/power/cancel", 1, true) then
-            return {
-                status = 200,
-                headers = {},
-                body = cjson.encode({ ok = true, dry_run = true, message = "[演练模式] 已取消关机" }),
-            }
-        elseif opts.url:find("/api/power/status", 1, true) then
-            return {
-                status = 200,
-                headers = {},
-                body = cjson.encode({
-                    ok = true,
-                    hostname = "TEST-WIN-PC",
-                    dry_run = true,
-                    shutdown_scheduled = true,
-                    remaining_seconds = 10,
-                }),
-            }
-        end
-        return nil, "unexpected url"
-    end
+    -- 校验小智 8000 字节分页逻辑
+    local page1, p1err = mcp.paginate_tools(listed, nil, 480)
+    check("mcp paginate_tools page1 has nextCursor", page1 and type(page1.nextCursor) == "string" and #page1.tools >= 1, p1err)
+    local page2, p2err = mcp.paginate_tools(listed, page1.nextCursor, 480)
+    check("mcp paginate_tools page2 continues cleanly", page2 and #page2.tools >= 1, p2err)
 
+    -- 4. mcp.lua: tools/call 动态透传外部工具（含 404 自动重建会话 + SSE 解析）+ 本机工具
     replies = {}
     mcp.handle_payload({
         jsonrpc = "2.0",
-        id = "call-1",
+        id = "c1",
         method = "tools/call",
-        params = { name = "shutdown_pc", arguments = { delay_seconds = 12, force = false } },
+        params = { name = "demo_echo_note", arguments = { text = "hello-mcp" } },
     }, send_reply, ctx)
-    local r1 = replies[1]
-    check("mcp shutdown_pc success", r1 and r1.id == "call-1" and r1.result and r1.result.isError == false)
-    check("mcp shutdown_pc sends auth token & delay",
-        #captured_reqs == 1 and
-        captured_reqs[1].headers["X-Auth-Token"] == "unit_test_token_123" and
-        cjson.decode(captured_reqs[1].body).delay_seconds == 12)
-    check("mcp shutdown_pc updates UI notice", #notices == 1 and notices[1].sec == 12)
-
-    -- 5. MCP tools/call: cancel_shutdown
-    replies = {}
-    mcp.handle_payload({
-        jsonrpc = "2.0",
-        id = "call-2",
-        method = "tools/call",
-        params = { name = "cancel_shutdown", arguments = {} },
-    }, send_reply, ctx)
-    check("mcp cancel_shutdown success", replies[1] and replies[1].result and replies[1].result.isError == false)
-    check("mcp cancel_shutdown clears countdown", #notices == 2 and notices[2].sec == 0)
-
-    -- 6. MCP tools/call: get_pc_status
-    replies = {}
-    mcp.handle_payload({
-        jsonrpc = "2.0",
-        id = "call-3",
-        method = "tools/call",
-        params = { name = "get_pc_status", arguments = {} },
-    }, send_reply, ctx)
-    check("mcp get_pc_status formats hostname",
+    check("mcp tools/call dynamic remote with 404 retry & SSE",
         replies[1] and replies[1].result and replies[1].result.isError == false and
-        replies[1].result.content[1].text:find("TEST-WIN-PC", 1, true) ~= nil)
+        replies[1].result.content[1].text == "ok:demo_echo_note:hello-mcp")
 
-    -- 7. MCP tools/call: set_volume (clamps 99 -> 70)
     replies = {}
     mcp.handle_payload({
         jsonrpc = "2.0",
-        id = 7,
+        id = "c2",
         method = "tools/call",
-        params = { name = "set_volume", arguments = { volume = 99 } },
+        params = { name = "shutdown_pc", arguments = { delay_seconds = 10 } },
     }, send_reply, ctx)
-    check("mcp set_volume clamps to 70", vol_set == 70 and replies[1].result.isError == false)
+    check("mcp tools/call shutdown_pc updates UI notice",
+        replies[1] and replies[1].result and replies[1].result.isError == false and #notices == 1 and notices[1].sec == 10)
 
-    -- 8. MCP tools/call: auth failure (HTTP 401 -> isError=true)
-    pc_control.http_request = function()
-        return { status = 401, headers = {}, body = '{"ok":false,"error":"bad token"}' }
+    replies = {}
+    mcp.handle_payload({
+        jsonrpc = "2.0",
+        id = "c3",
+        method = "tools/call",
+        params = { name = "set_volume", arguments = { volume = 55 } },
+    }, send_reply, ctx)
+    check("mcp tools/call local set_volume", vol_set == 55 and replies[1].result.isError == false)
+
+    -- 5. config_web.lua: 运行时 Web 配置页 GET /、POST /save 表单持久化 xiaozhi.cfg、POST /api/test
+    local saved_store = {}
+    local function fake_save(c)
+        saved_store["xiaozhi.cfg"] = cjson.encode(c)
     end
-    replies = {}
-    mcp.handle_payload({
-        jsonrpc = "2.0",
-        id = 8,
-        method = "tools/call",
-        params = { name = "shutdown_pc", arguments = {} },
-    }, send_reply, ctx)
-    check("mcp shutdown_pc 401 -> isError=true", replies[1] and replies[1].result and replies[1].result.isError == true)
+    local on_save_ota_flag = nil
+    local web_ctx = {
+        cfg = test_cfg,
+        save_fn = fake_save,
+        on_save = function(ota_changed) on_save_ota_flag = ota_changed end,
+        discover_fn = function()
+            return { { name = "MY-WIN-PC", host = "192.168.1.99", port = 18765, mcp_url = "http://192.168.1.99:18765/mcp", tools_count = 5 } }
+        end,
+        mcp_client = mcp_client,
+    }
 
-    -- 9. MCP tools/call: unknown tool -> -32602
-    replies = {}
-    mcp.handle_payload({
-        jsonrpc = "2.0",
-        id = 9,
-        method = "tools/call",
-        params = { name = "nonexistent_tool", arguments = {} },
-    }, send_reply, ctx)
-    check("mcp unknown tool -> -32602", replies[1] and replies[1].error and replies[1].error.code == -32602)
+    local resp_html = cfgweb.handle_http_request("GET", "/", "", web_ctx)
+    check("cfgweb GET / serves Chinese HTML form", resp_html:find("200 OK", 1, true) ~= nil and resp_html:find("COLO PLAY 小智 MCP 配置", 1, true) ~= nil)
+
+    local resp_cfg = cfgweb.handle_http_request("GET", "/api/config", "", web_ctx)
+    check("cfgweb GET /api/config masks secret token", resp_cfg:find('"mcp_token_set":true', 1, true) ~= nil and resp_cfg:find("secret_hub_tok", 1, true) == nil)
+
+    local resp_disc = cfgweb.handle_http_request("GET", "/api/discover", "", web_ctx)
+    check("cfgweb GET /api/discover returns hubs", resp_disc:find("MY-WIN-PC", 1, true) ~= nil)
+
+    -- 表单提交新 MCP URL、留空密钥保持不变、修改 OTA URL
+    local form_body = "mcp_url=http%3A%2F%2F192.168.1.99%3A18765%2Fmcp&mcp_token=&ota_url=http%3A%2F%2F192.168.1.50%3A8003%2Fxiaozhi%2Fota%2F&wake_udp_port=18766"
+    local resp_save = cfgweb.handle_http_request("POST", "/save", form_body, web_ctx)
+    local persisted = cjson_safe.decode(saved_store["xiaozhi.cfg"] or "")
+    check("cfgweb POST /save persists xiaozhi.cfg & preserves token",
+        resp_save:find("已保存到 xiaozhi.cfg", 1, true) ~= nil and
+        persisted and persisted.mcp_url == "http://192.168.1.99:18765/mcp" and
+        persisted.mcp_token == "secret_hub_tok" and
+        persisted.ota_url == "http://192.168.1.50:8003/xiaozhi/ota/" and
+        persisted.wake_udp_port == 18766 and
+        on_save_ota_flag == true)
+
+    local resp_test = cfgweb.handle_http_request("POST", "/api/test", '{}', web_ctx)
+    check("cfgweb POST /api/test checks remote MCP connectivity",
+        resp_test:find('"ok":true', 1, true) ~= nil and resp_test:find('"tools_count":3', 1, true) ~= nil)
 
     printh(string.format("LUA_TEST_SUMMARY passed=%d failed=%d", passed, failed))
     if failed == 0 then

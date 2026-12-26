@@ -1,11 +1,11 @@
 -------------------------------------------------------------------------------
--- xiaozhi_app.lua — COLO PLAY 小智 AI 语音助手主程序（含 MCP 电脑关机 + 可选唤醒接口）
+-- xiaozhi_app.lua — COLO PLAY 小智 AI 语音助手主程序（标准 MCP 动态聚合 + 内置 Web 配置页）
 --
 -- 核心功能：
 -- 1. OTA 与 xiaozhi.me 激活绑定（兼容官方接口及自建 xiaozhi-esp32-server）
 -- 2. wss:// / ws:// 双向 Opus 语音对话（micpoll 16kHz/60ms 上行 + wave 下行 + 打断 + 回声排空）
--- 3. MCP JSON-RPC 2.0 协议支持（shutdown_pc / cancel_shutdown / get_pc_status / set_volume）
--- 4. 旋钮调音量、按键开始/打断、双击返回键退出会话
+-- 3. 动态标准 MCP 代理聚合（自动拉取远程标准 MCP Hub 工具并路由调用）
+-- 4. 内置运行时 Web 配置页 (http://<设备IP>:8080) + 局域网 UDP 自动发现，免重编译 ROM
 -- 5. 预留可选局域网 UDP 唤醒监听（wake_udp_port > 0 时启用）
 -------------------------------------------------------------------------------
 
@@ -15,7 +15,8 @@ cjson_safe = cjson_safe or require("cjson_safe")
 xz = {
     OTA_URL = XZ_DEFAULTS.ota_url,
     UA = XZ_DEFAULTS.user_agent,
-    state = "boot", -- boot | ota | activate | ready | connecting | listening | speaking | error
+    state = "boot", -- boot | ota | activate | ready | config | connecting | listening | speaking | error
+    prev_state = "ready",
     err = nil,
     cfg = {},
     devid = "",
@@ -42,6 +43,7 @@ xz = {
     pc_notice_t = nil,
     pc_deadline = nil,
     wake_srv = nil,
+    ota_dirty = false,
 }
 
 -- 生成 RFC 4122 UUID v4
@@ -56,7 +58,6 @@ function xz_gen_uuid()
     return h(1)..h(2)..h(3)..h(4).."-"..h(5)..h(6).."-"..h(7)..h(8).."-"..h(9)..h(10).."-"..h(11)..h(12)..h(13)..h(14)..h(15)..h(16)
 end
 
--- 获取设备 MAC 地址（缺失时基于 UUID 派生固定本地 MAC）
 function xz_mac()
     local m = svcget and svcget("$wifi.mac") or nil
     if type(m) == "string" and m ~= "00:00:00:00:00:00" and #m >= 17 then
@@ -71,13 +72,32 @@ function xz_mac()
     return string.format("02:%02x:%02x:%02x:%02x:%02x", b[2], b[3], b[4], b[5], b[6])
 end
 
--- 将编译期默认配置与设备持久化 xiaozhi.cfg 合并
+local function xz_apply_cfg_runtime(c)
+    xz.cfg = c
+    xz.OTA_URL = (type(c.ota_url) == "string" and #c.ota_url > 0) and c.ota_url or XZ_DEFAULTS.ota_url
+    xz.UA = (type(c.user_agent) == "string" and #c.user_agent > 0) and c.user_agent or XZ_DEFAULTS.user_agent
+    if type(c.deviceid) == "string" and #c.deviceid == 17 then
+        xz.devid = c.deviceid:lower()
+    else
+        xz.devid = xz_mac()
+    end
+end
+
+-- 读取设备持久化 xiaozhi.cfg 并与默认值合并（同时兼容旧版 pc_host/pc_port/pc_token 字段平滑迁移）
 function xz_cfg_load()
     local raw = __cfgread and __cfgread("xiaozhi.cfg") or nil
     local c = raw and cjson_safe.decode(raw) or nil
     if type(c) ~= "table" then c = {} end
 
-    -- 用 XZ_DEFAULTS 填充缺失字段（不覆盖用户已有持久化值）
+    -- 向后兼容：若旧配置里有 pc_host 且无 mcp_url，则自动迁移为标准 MCP URL
+    if (type(c.mcp_url) ~= "string" or #c.mcp_url == 0) and type(c.pc_host) == "string" and #c.pc_host > 0 then
+        local port = tonumber(c.pc_port) or 18765
+        c.mcp_url = "http://" .. c.pc_host .. ":" .. tostring(port) .. "/mcp"
+    end
+    if (type(c.mcp_token) ~= "string" or #c.mcp_token == 0) and type(c.pc_token) == "string" and #c.pc_token > 0 then
+        c.mcp_token = c.pc_token
+    end
+
     for k, v in pairs(XZ_DEFAULTS) do
         if c[k] == nil then
             c[k] = v
@@ -90,27 +110,19 @@ function xz_cfg_load()
         dirty = true
     end
 
-    xz.cfg = c
-    xz.OTA_URL = (type(c.ota_url) == "string" and #c.ota_url > 0) and c.ota_url or XZ_DEFAULTS.ota_url
-    xz.UA = (type(c.user_agent) == "string" and #c.user_agent > 0) and c.user_agent or XZ_DEFAULTS.user_agent
-    if type(c.deviceid) == "string" and #c.deviceid == 17 then
-        xz.devid = c.deviceid:lower()
-    else
-        xz.devid = xz_mac()
-    end
-
+    xz_apply_cfg_runtime(c)
     if dirty then xz_cfg_save(c) end
 end
 
 function xz_cfg_save(c)
     c = c or xz.cfg
-    xz.cfg = c
+    xz_apply_cfg_runtime(c)
     if __cfgwrite then
         __cfgwrite("xiaozhi.cfg", cjson.encode(c))
     end
 end
 
--- 发起 HTTP 请求（真机走 svcreq("http") 原生 TLS；若为 http:// 且无 svcreq 则回落 lan_http）
+-- 发起 HTTP 请求（真机走 svcreq("http") 原生 TLS；无 svcreq 且 http:// 时回落 lan_http）
 function xz_http(method, url, headers, reqdata, timeout, cb)
     if svcset and svcreq then
         xz.http_cb = cb
@@ -129,7 +141,6 @@ function xz_http(method, url, headers, reqdata, timeout, cb)
         return
     end
 
-    -- 桌面模拟器回落（仅支持 http:// 自建后端）
     if url:sub(1, 7):lower() == "http://" and copas and copas.addthread then
         copas.addthread(function()
             local resp, err = lan_http.request({
@@ -169,7 +180,6 @@ function xz_http_poll()
     end
 end
 
--- OTA 与激活流程（若配置了 direct_ws_url 则跳过 OTA 直连自建后端）
 function xz_ota()
     if type(xz.cfg.direct_ws_url) == "string" and #xz.cfg.direct_ws_url > 0 then
         xz.cfg.url = xz.cfg.direct_ws_url
@@ -272,7 +282,6 @@ function xz_activate_poll()
     end)
 end
 
--- 发送 WebSocket JSON 文本帧（自动附加 session_id）
 function xz_send_json(tbl)
     if not xz.ws or xz.ws:isclosed() then return end
     if xz.session_id and tbl.session_id == nil then
@@ -281,7 +290,6 @@ function xz_send_json(tbl)
     xz.ws:send(cjson.encode(tbl), "text")
 end
 
--- 握手：声明支持 MCP 协议与 16kHz/60ms 单声道 Opus
 function xz_hello()
     xz_send_json({
         type = "hello",
@@ -320,7 +328,6 @@ function xz_set_volume(v)
     xz.vol_t = time()
 end
 
--- 更新屏幕上的电脑电源操作提示条
 local function xz_on_pc_notice(text, countdown_sec)
     xz.pc_notice = text
     xz.pc_notice_t = time()
@@ -332,7 +339,6 @@ local function xz_on_pc_notice(text, countdown_sec)
     xz_ui_add("sys", text)
 end
 
--- 配置 Opus 编解码器
 local function xz_audio_init(dec_sr, dec_fd)
     if statctl then
         statctl("oers", 16000)
@@ -347,7 +353,6 @@ local function xz_audio_init(dec_sr, dec_fd)
     if micpoll then micpoll(1) end
 end
 
--- 处理来自服务端的 MCP JSON-RPC 请求
 local function xz_handle_mcp(msg)
     if type(msg.payload) ~= "table" then return end
     local sid = msg.session_id or xz.session_id
@@ -361,11 +366,36 @@ local function xz_handle_mcp(msg)
         cfg = xz.cfg,
         set_volume = xz_set_volume,
         on_pc_notice = xz_on_pc_notice,
-        pc = pc_control,
+        mcp_client = mcp_client,
     })
 end
 
--- 启动小智语音会话
+-- 进入运行时配置模式（启动内置 Web 配置页 + 局域网自动发现）
+function xz_config_enter()
+    if xz.state == "config" then return end
+    xz_session_stop()
+    xz.prev_state = (xz.state == "error") and "error" or "ready"
+    xz.ota_dirty = false
+    xz.state = "config"
+    cfgweb.start(function(ota_changed)
+        if ota_changed then
+            xz.ota_dirty = true
+        end
+    end)
+end
+
+-- 退出配置模式（关闭 TCP 8080 监听，若改动了 OTA/WS 则自动刷新）
+function xz_config_exit()
+    if xz.state ~= "config" then return end
+    cfgweb.stop()
+    if xz.ota_dirty then
+        xz.ota_dirty = false
+        xz_ota()
+    else
+        xz.state = "ready"
+    end
+end
+
 function xz_session_start()
     if xz.state ~= "ready" and xz.state ~= "error" then return end
     if not xz.cfg.url or #xz.cfg.url == 0 then
@@ -431,7 +461,6 @@ function xz_session_start()
         xz.state = "listening"
         xz_audio_init(16000, 60)
 
-        -- 音频上行 & 打断协程（每 ~33ms 轮询一次 micpoll）
         copas.addthread(function()
             while not sock:isclosed() and xz.ws == sock do
                 copas.sleep(0.033)
@@ -454,7 +483,6 @@ function xz_session_start()
             end
         end)
 
-        -- WebSocket 心跳协程
         copas.addthread(function()
             while not sock:isclosed() and xz.ws == sock do
                 copas.sleep(45)
@@ -464,7 +492,6 @@ function xz_session_start()
             end
         end)
 
-        -- 主接收循环
         while not sock:isclosed() do
             local frame, rerr = sock:receive()
             if frame then
@@ -478,7 +505,6 @@ function xz_session_start()
                         if mtype == "hello" then
                             xz.session_id = msg.session_id
                             sock.timeout = 30
-                            -- 若服务端下行采样率/帧长不同（如 24kHz），同步更新解码器
                             if type(msg.audio_params) == "table" and statctl then
                                 local sr = tonumber(msg.audio_params.sample_rate)
                                 local fd = tonumber(msg.audio_params.frame_duration)
@@ -534,7 +560,9 @@ function xz_ws_cleanup()
     xz.thinking = false
     if wave then wave("R") end
     if micpoll then micpoll(1) end
-    xz.state = "ready"
+    if xz.state ~= "config" then
+        xz.state = "ready"
+    end
     xz_ui_add("sys", "-- 会话结束 --")
 end
 
@@ -547,7 +575,6 @@ function xz_session_stop()
     end
 end
 
--- 采集 Opus 帧并拆分 2 字节大端长度头后发送二进制帧
 function xz_mic_send(ws)
     if not micpoll then return end
     local raw = micpoll(3, 960, 3)
@@ -562,7 +589,6 @@ function xz_mic_send(ws)
     end
 end
 
--- 下行 Opus 音频写入 wave 播放缓冲（带 2 字节大端长度头）
 function xz_on_audio(data)
     if type(data) ~= "string" or #data == 0 or not wave then return end
     xz.audio_n = xz.audio_n + #data
@@ -584,7 +610,6 @@ function xz_on_tts_stop(aborted)
     end
 end
 
--- 可选：局域网 UDP 唤醒桥接监听（默认 wake_udp_port=0 不开启，不影响直连主流程）
 local function xz_wake_init()
     local port = tonumber(xz.cfg.wake_udp_port) or 0
     if port <= 0 or not net_bind or not copas then return end
@@ -633,7 +658,31 @@ function _init()
     xz_init()
 end
 
+local function xz_handle_config_input()
+    if btnp(0) then
+        xz_config_exit()
+        return
+    end
+    if btnp(1) or btnp(4) then
+        local hub = cfgweb.discovered and cfgweb.discovered[1] or nil
+        if hub and hub.mcp_url and hub.mcp_url ~= xz.cfg.mcp_url then
+            cfgweb.apply_updates(xz.cfg, { mcp_url = hub.mcp_url }, xz_cfg_save)
+            cfgweb.status_msg = "已填入发现的 MCP 地址"
+        elseif not cfgweb.scanning and copas and copas.addthread then
+            copas.addthread(function()
+                cfgweb.discover_lan(xz.cfg.discover_udp_port, 0.7)
+            end)
+        end
+    end
+end
+
 function _update()
+    if xz.state == "config" then
+        xz_handle_config_input()
+        xz_tick()
+        return
+    end
+
     -- 确认键（按键 1 或 4）：开始会话 / 打断播报
     if btnp(1) or btnp(4) then
         if xz.state == "ready" or xz.state == "error" then
@@ -643,9 +692,16 @@ function _update()
         end
     end
 
-    -- 旋钮/方向键调音量（2/3 或 5/6）
-    if btnp(2) or btnp(3) then
-        xz_set_volume((xz.vol or 60) + (btnp(3) and 5 or -5))
+    -- 首页/错误页按左键 (btn 2) 快速进入内置配置模式；对话中作为旋钮调音量
+    if xz.state == "ready" or xz.state == "error" then
+        if btnp(2) then
+            xz_config_enter()
+            return
+        end
+    else
+        if btnp(2) or btnp(3) then
+            xz_set_volume((xz.vol or 60) + (btnp(3) and 5 or -5))
+        end
     end
     if btnp(5) or btnp(6) then
         xz_set_volume((xz.vol or 60) + (btnp(6) and 5 or -5))
@@ -655,6 +711,7 @@ function _update()
     if btnp(0) then
         if (time() - (xz.t0 or -10)) < 0.4 then
             xz.t0 = -10
+            cfgweb.stop()
             xz_session_stop()
             if toidle then toidle() end
         else
@@ -667,6 +724,19 @@ end
 
 function _draw()
     xz_ui_draw()
+    copas.step()
+end
+
+-- 同时对接 ColoX 原生设备端配置界面回调（若 BIOS 调起则复用内置 Web 配置页）
+function _cfg_update()
+    if xz.state ~= "config" then
+        xz_config_enter()
+    end
+    xz_handle_config_input()
+end
+
+function _cfg_draw()
+    xzui_config()
     copas.step()
 end
 
