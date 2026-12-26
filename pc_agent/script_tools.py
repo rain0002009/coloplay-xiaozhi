@@ -257,9 +257,14 @@ class ScriptToolManager:
         tools_dir: Optional[Path] = None,
         *,
         runtime_overrides: Optional[dict[str, Optional[str]]] = None,
+        dry_run: bool = False,
+        default_delay: int = 5,
     ) -> None:
         self.tools_dir = (tools_dir or (Path(__file__).resolve().parent / "custom_tools")).resolve()
         self.cache_dir = self.tools_dir / ".cache" / "go_bins"
+        self.state_cache_dir = self.tools_dir / ".cache"
+        self.dry_run = bool(dry_run)
+        self.default_delay = int(default_delay)
         self.tools_dir.mkdir(parents=True, exist_ok=True)
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
@@ -565,6 +570,9 @@ class ScriptToolManager:
         env = os.environ.copy()
         env["MCP_TOOL_NAME"] = str(name)
         env["MCP_ARGS_JSON"] = args_json
+        env["MCP_DRY_RUN"] = "1" if self.dry_run else "0"
+        env["MCP_DEFAULT_DELAY"] = str(self.default_delay)
+        env["MCP_CACHE_DIR"] = str(self.state_cache_dir)
         if norm_lang == "py":
             env["PYTHONIOENCODING"] = "utf-8"
             env["PYTHONUTF8"] = "1"

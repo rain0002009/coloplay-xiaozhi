@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import shutil
 import socket
 import sys
+import tempfile
 import threading
 import unittest
 import urllib.error
@@ -16,6 +18,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "pc_agent"))
 
 import mcp_hub as hub  # noqa: E402
+import script_tools as st  # noqa: E402
 
 
 def start_mock_upstream_http_mcp() -> tuple[ThreadingHTTPServer, int, threading.Thread]:
@@ -108,11 +111,18 @@ def start_mock_upstream_http_mcp() -> tuple[ThreadingHTTPServer, int, threading.
 class TestStandardMcpHub(unittest.TestCase):
     def setUp(self) -> None:
         self.token = "hub_secret_token_2026"
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.tools_dir = Path(self.tmpdir.name) / "custom_tools"
+        shutil.copytree(
+            REPO_ROOT / "pc_agent" / "custom_tools",
+            self.tools_dir,
+            ignore=shutil.ignore_patterns(".cache", "__pycache__"),
+        )
         self.up_srv, self.up_port, self.up_thread = start_mock_upstream_http_mcp()
         self.controller = hub.PowerController(dry_run=True, default_delay=5)
+        self.script_mgr = st.ScriptToolManager(self.tools_dir, dry_run=True, default_delay=5)
         self.aggregator = hub.McpAggregator(
             power_controller=self.controller,
-            builtin_power_enabled=True,
             mcp_servers={
                 "demo_stdio": {
                     "transport": "stdio",
@@ -134,6 +144,7 @@ class TestStandardMcpHub(unittest.TestCase):
                     "enabled": False,
                 },
             },
+            script_manager=self.script_mgr,
         )
         self.server = hub.create_hub_server(
             host="127.0.0.1",
@@ -155,6 +166,7 @@ class TestStandardMcpHub(unittest.TestCase):
         self.up_srv.shutdown()
         self.up_srv.server_close()
         self.up_thread.join(timeout=3)
+        self.tmpdir.cleanup()
 
     def _mcp_post(
         self,

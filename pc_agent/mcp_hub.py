@@ -638,19 +638,27 @@ class HttpMcpUpstream(BaseUpstreamMcpClient):
 
 
 class McpAggregator:
-    """聚合内置本机工具、`mcpServers` 外部 MCP 服务与自定义脚本 MCP 工具。"""
+    """聚合 `pc_agent/custom_tools/` 自定义/默认脚本工具与 `mcpServers` 外部标准 MCP 服务。"""
 
     def __init__(
         self,
         *,
         power_controller: PowerController,
-        builtin_power_enabled: bool = True,
+        builtin_power_enabled: bool = False,
         mcp_servers: Optional[dict[str, dict[str, Any]]] = None,
         script_manager: Optional[ScriptToolManager] = None,
     ) -> None:
         self.power_controller = power_controller
-        self.builtin_power_enabled = builtin_power_enabled
-        self.script_manager = script_manager if script_manager is not None else ScriptToolManager()
+        # 保留该属性以兼容旧配置调用；关机等工具已迁移为 custom_tools/ 下的可编辑默认脚本
+        self.builtin_power_enabled = bool(builtin_power_enabled)
+        self.script_manager = (
+            script_manager
+            if script_manager is not None
+            else ScriptToolManager(
+                dry_run=power_controller.dry_run,
+                default_delay=power_controller.default_delay,
+            )
+        )
         self._lock = threading.RLock()
         self._upstreams: dict[str, BaseUpstreamMcpClient] = {}
         self._tool_routes: dict[str, tuple[str, str]] = {}  # exposed_name -> (server_name, original_name)
@@ -700,74 +708,14 @@ class McpAggregator:
                 else:
                     LOG.warning("忽略无效的 mcpServers 条目 '%s': %s", name, spec)
 
-    def _builtin_tools(self) -> list[dict[str, Any]]:
-        if not self.builtin_power_enabled:
-            return []
-        return [
-            {
-                "name": "shutdown_pc",
-                "description": "关闭用户的 Windows 电脑。默认延迟 5 秒关机以便反悔，期间可通过 cancel_shutdown 取消。",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "delay_seconds": {
-                            "type": "integer",
-                            "description": "延迟关机秒数（默认 5，范围 0 到 300）",
-                            "minimum": 0,
-                            "maximum": 300,
-                        },
-                        "force": {
-                            "type": "boolean",
-                            "description": "是否强制关闭未保存的应用（默认 false）",
-                        },
-                    },
-                },
-            },
-            {
-                "name": "cancel_shutdown",
-                "description": "取消正在倒计时的 Windows 电脑关机计划。",
-                "inputSchema": {"type": "object", "properties": {}},
-            },
-            {
-                "name": "get_pc_status",
-                "description": "查询 Windows 电脑 MCP Hub 在线状态及当前是否存在待执行的关机倒计时。",
-                "inputSchema": {"type": "object", "properties": {}},
-            },
-        ]
-
-    def _call_builtin(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
-        if name == "shutdown_pc":
-            code, res = self.power_controller.schedule_shutdown(
-                delay_seconds=arguments.get("delay_seconds"),
-                force=bool(arguments.get("force", False)),
-                reason=str(arguments.get("reason", "coloplay_xiaozhi_mcp")),
-            )
-            ok = code == 200 and bool(res.get("ok"))
-            text = str(res.get("message") or res.get("error") or "")
-            return {"content": [{"type": "text", "text": text}], "isError": not ok}
-        if name == "cancel_shutdown":
-            code, res = self.power_controller.cancel_shutdown()
-            ok = code == 200 and bool(res.get("ok"))
-            text = str(res.get("message") or res.get("error") or "")
-            return {"content": [{"type": "text", "text": text}], "isError": not ok}
-        if name == "get_pc_status":
-            st = self.power_controller.status()
-            parts = [f"电脑在线（主机：{st['hostname']}）"]
-            if st.get("dry_run"):
-                parts.append("演练模式")
-            if st.get("shutdown_scheduled"):
-                parts.append(f"关机倒计时剩余 {st.get('remaining_seconds', 0)} 秒")
-            else:
-                parts.append("当前无待执行关机任务")
-            return {"content": [{"type": "text", "text": "，".join(parts)}], "isError": False}
-        raise KeyError(name)
-
     def reserved_tool_names(self) -> set[str]:
-        """返回已被内置工具与外部 mcpServers 占用的工具名集合（禁止自定义脚本覆盖）。"""
+        """返回已被外部 mcpServers 占用的工具名集合（自定义/默认脚本可自由编辑与删除，但不可覆盖外部服务）。"""
         with self._lock:
-            names = {str(t["name"]) for t in self._builtin_tools()}
+            if self._upstreams and not self._tool_routes:
+                self.refresh_tools()
+            names: set[str] = set()
             for exposed_name, (srv_name, _) in self._tool_routes.items():
-                if srv_name not in ("__builtin__", "__script__"):
+                if srv_name != "__script__":
                     names.add(exposed_name)
             return names
 
@@ -776,11 +724,6 @@ class McpAggregator:
             aggregated: list[dict[str, Any]] = []
             external_list: list[dict[str, Any]] = []
             routes: dict[str, tuple[str, str]] = {}
-
-            for tool in self._builtin_tools():
-                tname = str(tool["name"])
-                aggregated.append(tool)
-                routes[tname] = ("__builtin__", tname)
 
             for srv_name, upstream in self._upstreams.items():
                 try:
@@ -807,7 +750,7 @@ class McpAggregator:
                 for st in self.script_manager.get_mcp_tool_schemas():
                     sname = str(st["name"])
                     if sname in routes:
-                        LOG.warning("自定义脚本工具 '%s' 与内置/外部工具重名，已跳过注册", sname)
+                        LOG.warning("脚本工具 '%s' 与外部 MCP 工具重名，已跳过注册", sname)
                         continue
                     aggregated.append(st)
                     routes[sname] = ("__script__", sname)
@@ -822,9 +765,8 @@ class McpAggregator:
             self.refresh_tools()
             custom_tools = self.script_manager.list_tools(include_code=True) if self.script_manager else []
             return {
-                "builtin": list(self._builtin_tools()),
-                "external": list(self._external_tools),
                 "custom": custom_tools,
+                "external": list(self._external_tools),
             }
 
     def get_tools(self, *, force_refresh: bool = True) -> list[dict[str, Any]]:
@@ -841,8 +783,6 @@ class McpAggregator:
             if route is None:
                 return False, {"code": -32602, "message": f"Unknown tool: {tool_name}"}
             srv_name, orig_name = route
-            if srv_name == "__builtin__":
-                return True, self._call_builtin(orig_name, arguments)
             if srv_name == "__script__":
                 script_mgr = self.script_manager
                 if script_mgr is None:
@@ -856,15 +796,6 @@ class McpAggregator:
     def servers_summary(self) -> list[dict[str, Any]]:
         with self._lock:
             items: list[dict[str, Any]] = []
-            if self.builtin_power_enabled:
-                items.append(
-                    {
-                        "name": "builtin_power",
-                        "transport": "builtin",
-                        "status": "ok",
-                        "tools": [t["name"] for t in self._builtin_tools()],
-                    }
-                )
             if self.script_manager is not None:
                 enabled_scripts = [t["name"] for t in self.script_manager.list_tools(include_code=False, enabled_only=True)]
                 items.append(
@@ -1020,16 +951,42 @@ def create_hub_server(
             self.end_headers()
             self.wfile.write(raw)
 
-        def _send_static(self, filename: str, content_type: str) -> None:
-            file_path = (studio_root / filename).resolve()
-            if file_path.parent != studio_root or not file_path.is_file():
+        _MIME_MAP = {
+            ".html": "text/html; charset=utf-8",
+            ".css": "text/css; charset=utf-8",
+            ".js": "application/javascript; charset=utf-8",
+            ".mjs": "application/javascript; charset=utf-8",
+            ".json": "application/json; charset=utf-8",
+            ".ttf": "font/ttf",
+            ".woff": "font/woff",
+            ".woff2": "font/woff2",
+            ".svg": "image/svg+xml",
+            ".wasm": "application/wasm",
+            ".txt": "text/plain; charset=utf-8",
+        }
+
+        def _send_static(self, relpath: str, content_type: Optional[str] = None) -> None:
+            clean = urllib.parse.unquote(relpath).lstrip("/")
+            if not clean or ".." in clean or "\\" in clean:
+                self._send_json(400, {"ok": False, "error": "invalid asset path"})
+                return
+            try:
+                file_path = (studio_root / clean).resolve()
+                inside = file_path.is_relative_to(studio_root)
+            except Exception:
+                inside = False
+                file_path = studio_root
+            if not inside or not file_path.is_file():
                 self._send_json(404, {"ok": False, "error": "studio asset not found"})
                 return
+            ctype = content_type or self._MIME_MAP.get(file_path.suffix.lower(), "application/octet-stream")
             raw = file_path.read_bytes()
             self.send_response(200)
-            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(raw)))
-            self.send_header("Cache-Control", "no-store")
+            # 本地 vendor/monaco 资源可强缓存，主页面/业务脚本禁用缓存便于热更新
+            cache_ctrl = "public, max-age=86400" if clean.startswith("vendor/") else "no-store"
+            self.send_header("Cache-Control", cache_ctrl)
             self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(raw)
@@ -1208,21 +1165,16 @@ def create_hub_server(
             parsed = urllib.parse.urlsplit(self.path)
             path = parsed.path
 
-            # 可视化脚本工作台静态页面（仅允许本机回环访问，不泄露密钥）
-            if path in ("/", "/studio", "/studio/"):
+            # 可视化脚本工作台静态页面及离线 Monaco Editor 资源（仅允许本机回环访问，不泄露密钥）
+            if path in ("/", "/studio", "/studio/", "/tutorial"):
                 if not self._check_loopback():
                     return
                 self._send_static("index.html", "text/html; charset=utf-8")
                 return
-            if path == "/studio/style.css":
+            if path.startswith("/studio/"):
                 if not self._check_loopback():
                     return
-                self._send_static("style.css", "text/css; charset=utf-8")
-                return
-            if path == "/studio/app.js":
-                if not self._check_loopback():
-                    return
-                self._send_static("app.js", "application/javascript; charset=utf-8")
+                self._send_static(path[len("/studio/") :])
                 return
 
             # 脚本工作台管理 API（严格限制本机回环 + 密钥鉴权）

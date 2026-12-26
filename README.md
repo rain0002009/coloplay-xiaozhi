@@ -3,9 +3,9 @@
 适用于 **Cololight COLO PLAY v1** 的 **ColoX Lua 插件（`.clx` / `.rom`）** + **标准 MCP Streamable HTTP Hub**，实现：
 - **小智 AI 双向语音对话**（官方 `xiaozhi.me` 激活与自建 `xiaozhi-esp32-server` 双兼容）
 - **动态标准 MCP 代理与聚合**（接入任意标准 `stdio` / `http` MCP 服务，新增工具**无需重新编译 ROM**）
-- **可视化脚本 MCP 工作台（Python / Go / Node.js）**（在电脑浏览器打开 `http://127.0.0.1:18765/` 可视化编写脚本、配置参数 Schema、在线试运行并热发布为标准 MCP 工具，**无需重启服务、无需重编译 ROM**）
+- **可视化脚本 MCP 工作台（离线 Monaco Editor + Python / Go / Node.js）**（在电脑浏览器打开 `http://127.0.0.1:18765/` 使用 VS Code 同款 Monaco Editor 可视化编写脚本、配置参数 Schema、在线试运行并热发布为标准 MCP 工具，内含手把手「MCP 编写教程」页，**无需重启服务、无需重编译 ROM**）
 - **插件内置运行时 Web 配置页 + 局域网自动发现**（在手机/电脑浏览器填写 MCP 地址、Token、OTA 地址并持久化保存到 `xiaozhi.cfg`，**无需修改 `config.lua` 重新编译 ROM**）
-- **内置安全电脑电源控制工具**（`shutdown_pc` 默认 5 秒延迟、`cancel_shutdown` 取消关机、`get_pc_status` 查询状态）
+- **默认可编辑的电脑电源控制脚本**（`shutdown_pc` 默认 5 秒延迟、`cancel_shutdown` 取消关机、`get_pc_status` 查询状态均以普通默认脚本保存在 `pc_agent/custom_tools/`，支持自由修改、启停或彻底删除）
 
 ## 项目目录结构
 
@@ -25,13 +25,14 @@ coloplay-xiaozhi/
 │       ├── ui.lua                 # 240x240 圆屏 UI（首页/配置页/激活页/对话字幕/倒计时条）
 │       └── xiaozhi_app.lua        # 小智主状态机、Opus 音频流、按键旋钮、_cfg_update/_cfg_draw
 ├── pc_agent/
-│   ├── mcp_hub.py                 # 零依赖标准 MCP Streamable HTTP Hub（聚合内置 + 自定义脚本 + stdio/http MCP）
+│   ├── mcp_hub.py                 # 零依赖标准 MCP Streamable HTTP Hub（聚合脚本工具 + 外部 stdio/http MCP）
 │   ├── script_tools.py            # 自定义脚本 MCP 工具引擎（Python/Go/Node.js、Go SHA-256 编译缓存、超时进程树强杀）
-│   ├── studio/                    # 零依赖中文可视化 MCP 脚本工作台 Web UI（仅 127.0.0.1 + Token 访问）
-│   │   ├── index.html
+│   ├── studio/                    # 零依赖中文可视化 MCP 脚本工作台 Web UI（仅 127.0.0.1 访问）
+│   │   ├── index.html             # 脚本工作台 + MCP 编写教程单页
 │   │   ├── style.css
-│   │   └── app.js
-│   ├── custom_tools/              # 持久化自定义脚本工具目录（自带安全只读示例 get_local_time）
+│   │   ├── app.js                 # Monaco Editor 集成、多语言教程示例与一键导入
+│   │   └── vendor/monaco/         # 本地离线精简版 Monaco Editor（python/go/javascript/json，免 CDN）
+│   ├── custom_tools/              # 持久化脚本工具目录（含默认可自由编辑/删除的 shutdown_pc/cancel_shutdown/get_pc_status/get_local_time）
 │   ├── pc_power_agent.py          # 向后兼容入口（委托给 mcp_hub.py）
 │   ├── config.example.json        # 含 mcpServers（stdio / http 示例）的配置模板
 │   ├── run_hidden.vbs             # 无窗口后台静默启动包装器
@@ -103,25 +104,26 @@ cd E:\workspace\coloplay-xiaozhi
 
 ---
 
-## 可视化编写自定义脚本并发布为 MCP 工具（Python / Go / Node.js）
+## 可视化编写自定义脚本并发布为 MCP 工具（Monaco Editor + Python / Go / Node.js）
 
 启动 `mcp_hub.py` 后，在本机电脑浏览器打开：
 
 ```text
-http://127.0.0.1:18765/
+http://127.0.0.1:18765/          # 脚本工作台（离线 Monaco Editor）
+http://127.0.0.1:18765/tutorial  # 手把手 MCP 编写教程（Python / Go / Node.js 实战示例 + 一键导入）
 ```
 
-1. **输入密钥登录**：粘贴 `pc_agent/config.json` 中的 `token`（工作台页面与 `/api/studio/*` 接口**严格仅允许本机 `127.0.0.1` / `::1` 访问**，局域网其他设备会被 403 拦截，防止未授权上传/执行任意脚本）。
-2. **新建或编辑脚本工具**：
-   - 点击 **「+ 新建脚本工具」**，填写工具名（英文标识符）、功能描述（写给小智 AI 理解何时调用）、选择语言（**Python / Go / Node.js**，自动检测本机已安装的运行时版本并支持一键填入入门模板）。
-   - 使用 **可视化参数编辑器** 添加参数（名称、类型、描述、默认值、是否必填），或切换 **「高级 JSON Schema」** 手动微调。
-3. **统一脚本输入输出协议**：
-   - 每次调用都会向子进程 `stdin` 写入 UTF-8 JSON `{"tool": "<name>", "arguments": {...}}`，同时注入环境变量 `MCP_TOOL_NAME` 和 `MCP_ARGS_JSON`。
+1. **输入密钥登录**：粘贴 `pc_agent/config.json` 中的 `token`（工作台页面、离线 Monaco 静态资源与 `/api/studio/*` 接口**严格仅允许本机 `127.0.0.1` / `::1` 访问**，局域网其他设备会被 403 拦截，防止未授权上传/执行任意脚本）。
+2. **VS Code 同款 Monaco Editor（离线本地托管）**：
+   - 支持 **Python / Go / JavaScript / JSON** 语法高亮、行号、自动缩进/括号补全、`Ctrl+S` 快捷保存；静态资源全部离线托管在 `pc_agent/studio/vendor/monaco/`，断网也能秒开（如加载异常自动降级到轻量文本框不卡死）。
+   - 默认提供的 `shutdown_pc`、`cancel_shutdown`、`get_pc_status` 与 `get_local_time` 均为普通可编辑脚本，存放在 `pc_agent/custom_tools/` 下，用户可在左侧栏自由点开修改、停用或彻底删除（删除后重启服务不会复活）。
+3. **手把手「MCP 编写教程」页**：
+   - 点击顶部导航 **「MCP 编写教程」** 可查看语音调用全链路图、4 步创建指南、stdin/stdout 与环境变量速查表（`MCP_TOOL_NAME`、`MCP_ARGS_JSON`、`MCP_DRY_RUN`、`MCP_DEFAULT_DELAY`），以及 3 个零依赖递进式实战示例（支持 **Python / Go / Node.js** 切换、**一键复制**、**一键导入到工作台新建**）。
+4. **统一脚本输入输出协议 & 一键试运行热发布**：
+   - 每次调用都会向子进程 `stdin` 写入 UTF-8 JSON `{"tool": "<name>", "arguments": {...}}`，同时注入环境变量 `MCP_TOOL_NAME`、`MCP_ARGS_JSON`、`MCP_DRY_RUN`、`MCP_DEFAULT_DELAY`。
    - 脚本打印到 `stdout` 的文本会直接作为标准 MCP `tools/call` 结果返回给小智；非零退出码则返回 `isError: true` 与 `stderr` 诊断。
    - **Go 脚本性能加速**：自动按源码 SHA-256 编译并缓存可执行文件到 `pc_agent/custom_tools/.cache/go_bins/`，首次编译后小智语音调用毫秒级响应；源码修改自动重新编译。
-4. **一键试运行与热发布**：
-   - 点击 **「生成默认参数」** -> **「▶ 试运行」** 实时查看退出码、耗时（ms）、Go 缓存命中状态及返回文本。
-   - 点击 **「保存并发布 (Ctrl+S)」** 后持久化至 `pc_agent/custom_tools/<工具名>/`，**无需重启 `mcp_hub.py`、无需重新编译 COLO PLAY `.rom`**，小智下次对话即可直接语音调用！
+   - 点击 **「生成默认参数」** -> **「▶ 试运行」** 实时查看结果；点击 **「保存并发布 (Ctrl+S)」** 立即热生效，**无需重启 `mcp_hub.py`、无需重新编译 COLO PLAY `.rom`**！
 
 ---
 
@@ -131,9 +133,6 @@ http://127.0.0.1:18765/
 
 ```json
 {
-  "builtin_tools": {
-    "power_control": { "enabled": true }
-  },
   "mcpServers": {
     "notes_fs": {
       "enabled": true,

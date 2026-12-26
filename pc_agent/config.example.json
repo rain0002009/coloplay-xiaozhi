@@ -6,11 +6,6 @@
   "default_delay_seconds": 5,
   "lan_only": true,
   "dry_run": false,
-  "builtin_tools": {
-    "power_control": {
-      "enabled": true
-    }
-  },
   "mcpServers": {
     "example_stdio_filesystem": {
       "enabled": false,

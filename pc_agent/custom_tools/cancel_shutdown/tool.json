@@ -1,0 +1,12 @@
+{
+  "name": "cancel_shutdown",
+  "description": "取消正在倒计时的 Windows 电脑关机计划。",
+  "language": "py",
+  "enabled": true,
+  "timeout": 15,
+  "inputSchema": {
+    "type": "object",
+    "properties": {}
+  },
+  "updated_at": 1735215000
+}

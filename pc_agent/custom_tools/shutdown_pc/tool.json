@@ -1,0 +1,25 @@
+{
+  "name": "shutdown_pc",
+  "description": "关闭用户的 Windows 电脑。默认延迟 5 秒关机以便反悔，期间可通过 cancel_shutdown 取消。",
+  "language": "py",
+  "enabled": true,
+  "timeout": 15,
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "delay_seconds": {
+        "type": "integer",
+        "description": "延迟关机秒数（默认 5，范围 0 到 300）",
+        "default": 5,
+        "minimum": 0,
+        "maximum": 300
+      },
+      "force": {
+        "type": "boolean",
+        "description": "是否强制关闭未保存的应用（默认 false）",
+        "default": false
+      }
+    }
+  },
+  "updated_at": 1735215000
+}

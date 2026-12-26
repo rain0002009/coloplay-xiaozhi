@@ -1,0 +1,12 @@
+{
+  "name": "get_pc_status",
+  "description": "查询 Windows 电脑在线状态及当前是否存在待执行的关机倒计时。",
+  "language": "py",
+  "enabled": true,
+  "timeout": 10,
+  "inputSchema": {
+    "type": "object",
+    "properties": {}
+  },
+  "updated_at": 1735215000
+}
