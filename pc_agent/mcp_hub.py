@@ -30,11 +30,20 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Optional
+
+from script_tools import (
+    DEFAULT_TIMEOUT as SCRIPT_DEFAULT_TIMEOUT,
+    STARTER_TEMPLATES,
+    ScriptToolManager,
+    validate_tool_name,
+    validate_timeout,
+)
 
 DEFAULT_HOST = "0.0.0.0"
 DEFAULT_PORT = 18765
@@ -57,6 +66,17 @@ def is_lan_or_loopback_ip(ip_str: str) -> bool:
     if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
         addr = addr.ipv4_mapped
     return bool(addr.is_loopback or addr.is_private or addr.is_link_local)
+
+
+def is_loopback_ip(ip_str: str) -> bool:
+    """严格判断客户端来源 IP 是否仅为本机回环地址（127.0.0.1 / ::1）。"""
+    try:
+        addr = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    return bool(addr.is_loopback)
 
 
 def clamp_delay(value: Any, default: int = DEFAULT_DELAY_SECONDS) -> tuple[Optional[int], Optional[str]]:
@@ -618,7 +638,7 @@ class HttpMcpUpstream(BaseUpstreamMcpClient):
 
 
 class McpAggregator:
-    """聚合内置本机工具与 `mcpServers` 中配置的任意标准 MCP 服务端。"""
+    """聚合内置本机工具、`mcpServers` 外部 MCP 服务与自定义脚本 MCP 工具。"""
 
     def __init__(
         self,
@@ -626,13 +646,16 @@ class McpAggregator:
         power_controller: PowerController,
         builtin_power_enabled: bool = True,
         mcp_servers: Optional[dict[str, dict[str, Any]]] = None,
+        script_manager: Optional[ScriptToolManager] = None,
     ) -> None:
         self.power_controller = power_controller
         self.builtin_power_enabled = builtin_power_enabled
+        self.script_manager = script_manager if script_manager is not None else ScriptToolManager()
         self._lock = threading.RLock()
         self._upstreams: dict[str, BaseUpstreamMcpClient] = {}
         self._tool_routes: dict[str, tuple[str, str]] = {}  # exposed_name -> (server_name, original_name)
         self._cached_tools: list[dict[str, Any]] = []
+        self._external_tools: list[dict[str, Any]] = []
         self.configure_servers(mcp_servers or {})
 
     def configure_servers(self, mcp_servers: dict[str, dict[str, Any]]) -> None:
@@ -739,9 +762,19 @@ class McpAggregator:
             return {"content": [{"type": "text", "text": "，".join(parts)}], "isError": False}
         raise KeyError(name)
 
+    def reserved_tool_names(self) -> set[str]:
+        """返回已被内置工具与外部 mcpServers 占用的工具名集合（禁止自定义脚本覆盖）。"""
+        with self._lock:
+            names = {str(t["name"]) for t in self._builtin_tools()}
+            for exposed_name, (srv_name, _) in self._tool_routes.items():
+                if srv_name not in ("__builtin__", "__script__"):
+                    names.add(exposed_name)
+            return names
+
     def refresh_tools(self) -> list[dict[str, Any]]:
         with self._lock:
             aggregated: list[dict[str, Any]] = []
+            external_list: list[dict[str, Any]] = []
             routes: dict[str, tuple[str, str]] = {}
 
             for tool in self._builtin_tools():
@@ -765,11 +798,34 @@ class McpAggregator:
                     if "inputSchema" not in tool_copy or not isinstance(tool_copy["inputSchema"], dict):
                         tool_copy["inputSchema"] = {"type": "object", "properties": {}}
                     aggregated.append(tool_copy)
+                    ext_entry = dict(tool_copy)
+                    ext_entry["server"] = srv_name
+                    external_list.append(ext_entry)
                     routes[exposed_name] = (srv_name, orig_name)
+
+            if self.script_manager is not None:
+                for st in self.script_manager.get_mcp_tool_schemas():
+                    sname = str(st["name"])
+                    if sname in routes:
+                        LOG.warning("自定义脚本工具 '%s' 与内置/外部工具重名，已跳过注册", sname)
+                        continue
+                    aggregated.append(st)
+                    routes[sname] = ("__script__", sname)
 
             self._tool_routes = routes
             self._cached_tools = aggregated
+            self._external_tools = external_list
             return list(aggregated)
+
+    def categorized_tools(self) -> dict[str, list[dict[str, Any]]]:
+        with self._lock:
+            self.refresh_tools()
+            custom_tools = self.script_manager.list_tools(include_code=True) if self.script_manager else []
+            return {
+                "builtin": list(self._builtin_tools()),
+                "external": list(self._external_tools),
+                "custom": custom_tools,
+            }
 
     def get_tools(self, *, force_refresh: bool = True) -> list[dict[str, Any]]:
         if force_refresh or not self._cached_tools:
@@ -787,6 +843,11 @@ class McpAggregator:
             srv_name, orig_name = route
             if srv_name == "__builtin__":
                 return True, self._call_builtin(orig_name, arguments)
+            if srv_name == "__script__":
+                script_mgr = self.script_manager
+                if script_mgr is None:
+                    return False, {"code": -32602, "message": "Script tool manager unavailable"}
+                return True, script_mgr.call_tool_mcp(orig_name, arguments)
             upstream = self._upstreams.get(srv_name)
         if upstream is None:
             return False, {"code": -32602, "message": f"MCP server unavailable: {srv_name}"}
@@ -802,6 +863,16 @@ class McpAggregator:
                         "transport": "builtin",
                         "status": "ok",
                         "tools": [t["name"] for t in self._builtin_tools()],
+                    }
+                )
+            if self.script_manager is not None:
+                enabled_scripts = [t["name"] for t in self.script_manager.list_tools(include_code=False, enabled_only=True)]
+                items.append(
+                    {
+                        "name": "custom_scripts",
+                        "transport": "script",
+                        "status": "ok",
+                        "tools": enabled_scripts,
                     }
                 )
             for name, upstream in self._upstreams.items():
@@ -916,17 +987,19 @@ def create_hub_server(
     aggregator: Optional[McpAggregator] = None,
     lan_only: bool = True,
     reload_callback: Optional[Callable[[], list[dict[str, Any]]]] = None,
+    studio_dir: Optional[Path] = None,
 ) -> ThreadingHTTPServer:
-    """构建标准 MCP Streamable HTTP 服务端（同时兼容旧 /api/power/* 接口）。"""
+    """构建标准 MCP Streamable HTTP 服务端 + 本机可视化脚本工作台（严格回环+Token 鉴权）。"""
     if not token or len(token) < 8:
         raise ValueError("token 不能为空且长度至少为 8 位字符")
 
     hub = aggregator or McpAggregator(power_controller=controller, builtin_power_enabled=True)
+    studio_root = (studio_dir or (Path(__file__).resolve().parent / "studio")).resolve()
     sessions: dict[str, float] = {}
     sessions_lock = threading.Lock()
 
     class McpHubHandler(BaseHTTPRequestHandler):
-        server_version = "ColoPlayMcpHub/2.0"
+        server_version = "ColoPlayMcpHub/2.1"
 
         def log_message(self, fmt: str, *args: Any) -> None:
             LOG.info("%s - %s", self.client_address[0], fmt % args)
@@ -947,6 +1020,20 @@ def create_hub_server(
             self.end_headers()
             self.wfile.write(raw)
 
+        def _send_static(self, filename: str, content_type: str) -> None:
+            file_path = (studio_root / filename).resolve()
+            if file_path.parent != studio_root or not file_path.is_file():
+                self._send_json(404, {"ok": False, "error": "studio asset not found"})
+                return
+            raw = file_path.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(raw)
+
         def _send_empty(self, status: int, extra_headers: Optional[dict[str, str]] = None) -> None:
             self.send_response(status)
             self.send_header("Content-Length", "0")
@@ -964,6 +1051,23 @@ def create_hub_server(
                 self._send_json(403, {"ok": False, "error": "仅允许局域网设备访问"})
                 return False
             return True
+
+        def _check_loopback(self) -> bool:
+            client_ip = self.client_address[0]
+            if not is_loopback_ip(client_ip):
+                LOG.warning("拒绝非本机来源访问脚本工作台: client=%s path=%s", client_ip, self.path)
+                self._send_json(403, {"ok": False, "error": "脚本工作台管理接口仅允许本机 (127.0.0.1 / ::1) 访问"})
+                return False
+            return True
+
+        def _extract_studio_tool_name(self, raw_segment: str) -> tuple[Optional[str], Optional[str]]:
+            if ".." in raw_segment or "%2e" in raw_segment.lower() or "%2f" in raw_segment.lower() or "%5c" in raw_segment.lower():
+                return None, "工具名包含非法路径字符"
+            name = urllib.parse.unquote(raw_segment)
+            ok, err = validate_tool_name(name)
+            if not ok:
+                return None, err or "非法工具名"
+            return name, None
 
         def _check_auth(self) -> bool:
             hdr = self.headers.get("X-Auth-Token", "")
@@ -1101,9 +1205,86 @@ def create_hub_server(
             )
 
         def do_GET(self) -> None:
+            parsed = urllib.parse.urlsplit(self.path)
+            path = parsed.path
+
+            # 可视化脚本工作台静态页面（仅允许本机回环访问，不泄露密钥）
+            if path in ("/", "/studio", "/studio/"):
+                if not self._check_loopback():
+                    return
+                self._send_static("index.html", "text/html; charset=utf-8")
+                return
+            if path == "/studio/style.css":
+                if not self._check_loopback():
+                    return
+                self._send_static("style.css", "text/css; charset=utf-8")
+                return
+            if path == "/studio/app.js":
+                if not self._check_loopback():
+                    return
+                self._send_static("app.js", "application/javascript; charset=utf-8")
+                return
+
+            # 脚本工作台管理 API（严格限制本机回环 + 密钥鉴权）
+            if path.startswith("/api/studio/"):
+                if not self._check_loopback() or not self._check_auth():
+                    return
+                mgr = hub.script_manager
+                if mgr is None:
+                    self._send_json(503, {"ok": False, "error": "脚本工具引擎未启用"})
+                    return
+                if path == "/api/studio/overview":
+                    qs = urllib.parse.parse_qs(parsed.query)
+                    runtimes = mgr.refresh_runtimes() if qs.get("refresh") == ["1"] else mgr.get_runtimes()
+                    cats = hub.categorized_tools()
+                    lan_ip = detect_lan_ip()
+                    actual_port = int(self.server.server_address[1])
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "hub_info": {
+                                "lan_ip": lan_ip,
+                                "port": actual_port,
+                                "mcp_url": f"http://{lan_ip}:{actual_port}/mcp",
+                                "dry_run": controller.dry_run,
+                                "lan_only": lan_only,
+                            },
+                            "runtimes": runtimes,
+                            "templates": STARTER_TEMPLATES,
+                            "tools": cats,
+                            "servers": hub.servers_summary(),
+                        },
+                    )
+                    return
+                if path == "/api/studio/runtimes":
+                    qs = urllib.parse.parse_qs(parsed.query)
+                    runtimes = mgr.refresh_runtimes() if qs.get("refresh") == ["1"] else mgr.get_runtimes()
+                    self._send_json(200, {"ok": True, "runtimes": runtimes})
+                    return
+                if path == "/api/studio/tools":
+                    self._send_json(200, {"ok": True, "tools": mgr.list_tools(include_code=True)})
+                    return
+                if path.startswith("/api/studio/tools/"):
+                    raw_name = path[len("/api/studio/tools/") :]
+                    if "/" in raw_name:
+                        self._send_json(400, {"ok": False, "error": "非法工具名路径"})
+                        return
+                    tname, nerr = self._extract_studio_tool_name(raw_name)
+                    if nerr or not tname:
+                        self._send_json(400, {"ok": False, "error": nerr or "非法工具名"})
+                        return
+                    tool = mgr.get_tool(tname)
+                    if not tool:
+                        self._send_json(404, {"ok": False, "error": f"工具不存在: {tname}"})
+                        return
+                    self._send_json(200, {"ok": True, "tool": tool})
+                    return
+                self._send_json(404, {"ok": False, "error": "not found"})
+                return
+
             if not self._check_lan():
                 return
-            path = self.path.split("?", 1)[0]
             if path == "/health":
                 self._send_json(200, {"ok": True, "service": "coloplay-mcp-hub", "mcp_endpoint": "/mcp"})
                 return
@@ -1123,10 +1304,69 @@ def create_hub_server(
                 return
             self._send_json(404, {"ok": False, "error": "not found"})
 
+        def do_PUT(self) -> None:
+            path = urllib.parse.urlsplit(self.path).path
+            if path.startswith("/api/studio/tools/"):
+                if not self._check_loopback() or not self._check_auth():
+                    return
+                mgr = hub.script_manager
+                if mgr is None:
+                    self._send_json(503, {"ok": False, "error": "脚本工具引擎未启用"})
+                    return
+                raw_name = path[len("/api/studio/tools/") :]
+                if "/" in raw_name:
+                    self._send_json(400, {"ok": False, "error": "非法工具名路径"})
+                    return
+                tname, nerr = self._extract_studio_tool_name(raw_name)
+                if nerr or not tname:
+                    self._send_json(400, {"ok": False, "error": nerr or "非法工具名"})
+                    return
+                body, err = self._read_json_body()
+                if err is not None or body is None:
+                    self._send_json(400, {"ok": False, "error": err or "bad request"})
+                    return
+                status, res = mgr.save_tool(
+                    name=tname,
+                    description=str(body.get("description", "")),
+                    language=str(body.get("language", "py")),
+                    code=str(body.get("code", "")),
+                    input_schema=body.get("inputSchema"),
+                    timeout=body.get("timeout", SCRIPT_DEFAULT_TIMEOUT),
+                    enabled=bool(body.get("enabled", True)),
+                    create_only=False,
+                    reserved_names=hub.reserved_tool_names(),
+                )
+                if res.get("ok"):
+                    hub.refresh_tools()
+                self._send_json(status, res)
+                return
+            self._send_json(404, {"ok": False, "error": "not found"})
+
         def do_DELETE(self) -> None:
+            path = urllib.parse.urlsplit(self.path).path
+            if path.startswith("/api/studio/tools/"):
+                if not self._check_loopback() or not self._check_auth():
+                    return
+                mgr = hub.script_manager
+                if mgr is None:
+                    self._send_json(503, {"ok": False, "error": "脚本工具引擎未启用"})
+                    return
+                raw_name = path[len("/api/studio/tools/") :]
+                if "/" in raw_name:
+                    self._send_json(400, {"ok": False, "error": "非法工具名路径"})
+                    return
+                tname, nerr = self._extract_studio_tool_name(raw_name)
+                if nerr or not tname:
+                    self._send_json(400, {"ok": False, "error": nerr or "非法工具名"})
+                    return
+                status, res = mgr.delete_tool(tname)
+                if res.get("ok"):
+                    hub.refresh_tools()
+                self._send_json(status, res)
+                return
+
             if not self._check_lan() or not self._check_auth():
                 return
-            path = self.path.split("?", 1)[0]
             if path == "/mcp":
                 sid = self.headers.get("Mcp-Session-Id")
                 if sid:
@@ -1137,9 +1377,97 @@ def create_hub_server(
             self._send_json(404, {"ok": False, "error": "not found"})
 
         def do_POST(self) -> None:
+            path = urllib.parse.urlsplit(self.path).path
+
+            # 脚本工作台写与执行接口（严格限制本机回环 + 密钥鉴权）
+            if path.startswith("/api/studio/"):
+                if not self._check_loopback() or not self._check_auth():
+                    return
+                mgr = hub.script_manager
+                if mgr is None:
+                    self._send_json(503, {"ok": False, "error": "脚本工具引擎未启用"})
+                    return
+                body, err = self._read_json_body()
+                if err is not None or body is None:
+                    self._send_json(400, {"ok": False, "error": err or "bad request"})
+                    return
+
+                if path == "/api/studio/tools":
+                    status, res = mgr.save_tool(
+                        name=str(body.get("name", "")),
+                        description=str(body.get("description", "")),
+                        language=str(body.get("language", "py")),
+                        code=str(body.get("code", "")),
+                        input_schema=body.get("inputSchema"),
+                        timeout=body.get("timeout", SCRIPT_DEFAULT_TIMEOUT),
+                        enabled=bool(body.get("enabled", True)),
+                        create_only=True,
+                        reserved_names=hub.reserved_tool_names(),
+                    )
+                    if res.get("ok"):
+                        hub.refresh_tools()
+                    self._send_json(status, res)
+                    return
+
+                if path == "/api/studio/tools/run":
+                    tname = str(body.get("name") or "preview_script")
+                    ok_n, nerr = validate_tool_name(tname)
+                    if not ok_n:
+                        self._send_json(400, {"ok": False, "error": nerr})
+                        return
+                    sec, terr = validate_timeout(body.get("timeout"), SCRIPT_DEFAULT_TIMEOUT)
+                    if terr or sec is None:
+                        self._send_json(400, {"ok": False, "error": terr})
+                        return
+                    args_obj = body.get("arguments")
+                    if args_obj is None:
+                        args_obj = {}
+                    if not isinstance(args_obj, dict):
+                        self._send_json(400, {"ok": False, "error": "arguments 必须是 JSON 对象"})
+                        return
+                    code = str(body.get("code", ""))
+                    if not code.strip():
+                        self._send_json(400, {"ok": False, "error": "脚本源码不能为空"})
+                        return
+                    run_res = mgr.run_source(
+                        name=tname,
+                        language=str(body.get("language", "py")),
+                        code=code,
+                        arguments=args_obj,
+                        timeout=sec,
+                    )
+                    mcp_text = (
+                        (run_res["stdout"].strip() or "(脚本执行完成，无输出)")
+                        if run_res["ok"]
+                        else (run_res["stderr"].strip() or f"exit={run_res['exit_code']}")
+                    )
+                    run_res["mcp_result"] = {
+                        "content": [{"type": "text", "text": mcp_text}],
+                        "isError": not run_res["ok"],
+                    }
+                    self._send_json(200, run_res)
+                    return
+
+                if path.startswith("/api/studio/tools/") and path.endswith("/toggle"):
+                    raw_name = path[len("/api/studio/tools/") : -len("/toggle")]
+                    if "/" in raw_name:
+                        self._send_json(400, {"ok": False, "error": "非法工具名路径"})
+                        return
+                    tname, nerr = self._extract_studio_tool_name(raw_name)
+                    if nerr or not tname:
+                        self._send_json(400, {"ok": False, "error": nerr or "非法工具名"})
+                        return
+                    status, res = mgr.toggle_tool(tname, bool(body.get("enabled", True)))
+                    if res.get("ok"):
+                        hub.refresh_tools()
+                    self._send_json(status, res)
+                    return
+
+                self._send_json(404, {"ok": False, "error": "not found"})
+                return
+
             if not self._check_lan() or not self._check_auth():
                 return
-            path = self.path.split("?", 1)[0]
             body, err = self._read_json_body()
             if err is not None or body is None:
                 self._send_json(400, {"ok": False, "error": err or "bad request"})
@@ -1306,8 +1634,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     lan_ip = detect_lan_ip()
     tools = aggregator.refresh_tools()
     LOG.info(
-        "COLO PLAY MCP Hub 已启动: mcp_url=http://%s:%d/mcp tools=%d lan_only=%s dry_run=%s",
+        "COLO PLAY MCP Hub 已启动: mcp_url=http://%s:%d/mcp studio_url=http://127.0.0.1:%d/ tools=%d lan_only=%s dry_run=%s",
         lan_ip,
+        port,
         port,
         len(tools),
         lan_only,

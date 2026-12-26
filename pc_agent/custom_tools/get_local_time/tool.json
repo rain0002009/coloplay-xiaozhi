@@ -1,0 +1,18 @@
+{
+  "name": "get_local_time",
+  "description": "获取 Windows 电脑当前的本地日期、时间与星期（安全只读示例脚本工具）。",
+  "language": "py",
+  "enabled": true,
+  "timeout": 10,
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "include_seconds": {
+        "type": "boolean",
+        "description": "是否包含秒数（默认 true）",
+        "default": true
+      }
+    }
+  },
+  "updated_at": 1735215000
+}

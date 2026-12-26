@@ -117,4 +117,5 @@ Write-Host ""
 Write-Host "=== 无需重新编译 ROM！在 COLO PLAY 插件配置页填写以下信息即可 ===" -ForegroundColor Cyan
 Write-Host "  MCP 服务地址 : http://${lanIp}:${Port}/mcp  (也支持在配置页一键自动发现)"
 Write-Host "  认证密钥     : $($cfg.token)"
+Write-Host "  脚本工作台   : http://127.0.0.1:${Port}/  (仅本机访问，支持 Python/Go/Node.js 可视化发布 MCP 工具)"
 Write-Host "  扩展外部 MCP : 编辑 $configPath 中的 mcpServers 字段后重启或 POST /api/mcp/reload"

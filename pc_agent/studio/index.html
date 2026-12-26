@@ -1,0 +1,207 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>COLO PLAY MCP 脚本工作台</title>
+  <link rel="stylesheet" href="/studio/style.css">
+</head>
+<body>
+  <!-- 顶部导航栏 -->
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-dot"></span>
+      <span class="brand-title">COLO PLAY MCP 脚本工作台</span>
+      <span class="brand-sub">Python · Go · Node.js 热发布</span>
+    </div>
+    <div class="topbar-right">
+      <div id="runtimeBadges" class="runtime-badges"></div>
+      <button id="btnRefreshRt" class="btn btn-ghost btn-sm" title="重新检测本机 py/go/node 环境">检测环境</button>
+      <button id="btnDrawer" class="btn btn-secondary btn-sm">连接与外部 MCP</button>
+      <button id="btnLogout" class="btn btn-ghost btn-sm" title="重新输入认证密钥">密钥</button>
+    </div>
+  </header>
+
+  <!-- 主三栏布局 -->
+  <div class="layout">
+    <!-- 左侧工具列表 -->
+    <aside class="sidebar">
+      <div class="sidebar-head">
+        <input id="searchInput" class="input" type="search" placeholder="搜索工具名或描述...">
+        <button id="btnNewTool" class="btn btn-primary btn-block">+ 新建脚本工具</button>
+      </div>
+      <div id="toolList" class="tool-list"></div>
+    </aside>
+
+    <!-- 中央编辑/检视区 -->
+    <main class="workspace">
+      <!-- 自定义脚本编辑器 -->
+      <section id="scriptEditorPanel" class="editor-panel">
+        <div class="editor-header">
+          <div class="field-inline">
+            <label for="toolName">工具名</label>
+            <input id="toolName" class="input mono" placeholder="如 query_stock / open_app" autocomplete="off">
+          </div>
+          <div class="field-inline">
+            <label for="toolLang">语言</label>
+            <select id="toolLang" class="input">
+              <option value="py">Python (py)</option>
+              <option value="node">Node.js (node)</option>
+              <option value="go">Go (go)</option>
+            </select>
+          </div>
+          <div class="field-inline field-sm">
+            <label for="toolTimeout">超时(秒)</label>
+            <input id="toolTimeout" class="input mono" type="number" min="1" max="120" value="15">
+          </div>
+          <label class="checkbox-inline" title="停用后小智将看不到此工具">
+            <input id="toolEnabled" type="checkbox" checked>
+            <span>启用</span>
+          </label>
+          <div class="header-actions">
+            <button id="btnApplyTemplate" class="btn btn-ghost btn-sm">填入模板</button>
+            <button id="btnSaveTool" class="btn btn-primary btn-sm">保存并发布 (Ctrl+S)</button>
+            <button id="btnDeleteTool" class="btn btn-danger btn-sm hidden">删除</button>
+          </div>
+        </div>
+
+        <div id="runtimeWarnBar" class="warn-banner hidden"></div>
+
+        <div class="desc-row">
+          <label for="toolDesc">功能描述（写给小智 AI 理解何时调用此工具）</label>
+          <input id="toolDesc" class="input" placeholder="例如：查询指定城市实时天气，或打开电脑上的音乐软件">
+        </div>
+
+        <!-- 可视化参数 Schema 编辑器 -->
+        <div class="card">
+          <div class="card-head">
+            <div class="tabs">
+              <button class="tab active" data-schema-tab="visual">可视化参数</button>
+              <button class="tab" data-schema-tab="json">高级 JSON Schema</button>
+            </div>
+            <button id="btnAddParam" class="btn btn-secondary btn-xs">+ 添加参数</button>
+          </div>
+          <div id="schemaVisualPane">
+            <table class="param-table">
+              <thead>
+                <tr>
+                  <th>参数名</th>
+                  <th>类型</th>
+                  <th>描述（AI 参考）</th>
+                  <th>默认值</th>
+                  <th style="width:52px;text-align:center">必填</th>
+                  <th style="width:46px"></th>
+                </tr>
+              </thead>
+              <tbody id="paramRows"></tbody>
+            </table>
+            <div id="paramEmptyHint" class="muted-hint">暂无参数（无参工具可直接留空，或点击右上角「+ 添加参数」）。</div>
+          </div>
+          <div id="schemaJsonPane" class="hidden">
+            <textarea id="schemaJsonInput" class="code-area code-area-sm" spellcheck="false"></textarea>
+          </div>
+        </div>
+
+        <!-- 代码编辑 + 试运行上下分栏 -->
+        <div class="code-and-run">
+          <div class="card code-card">
+            <div class="card-head">
+              <span class="card-title">脚本源码 <span id="codeFileHint" class="muted-tag">script.py</span></span>
+              <span class="proto-tip">stdin 传入 JSON <code>{"tool","arguments"}</code> · stdout 输出即返回给小智</span>
+            </div>
+            <textarea id="codeEditor" class="code-area code-area-main" spellcheck="false" placeholder="在此编写脚本代码..."></textarea>
+          </div>
+
+          <div class="card run-card">
+            <div class="card-head">
+              <span class="card-title">在线调试 / 试运行</span>
+              <div class="run-actions">
+                <button id="btnGenTestArgs" class="btn btn-ghost btn-xs">生成默认参数</button>
+                <button id="btnRunScript" class="btn btn-accent btn-sm">▶ 试运行</button>
+              </div>
+            </div>
+            <div class="run-grid">
+              <div class="run-col">
+                <label class="mini-label" for="testArgsInput">测试参数 (JSON Object)</label>
+                <textarea id="testArgsInput" class="code-area code-area-run" spellcheck="false">{}</textarea>
+              </div>
+              <div class="run-col">
+                <div class="result-meta">
+                  <span class="mini-label">执行输出</span>
+                  <div id="runMetaPills" class="pill-group"></div>
+                </div>
+                <pre id="runOutput" class="output-box">点击「试运行」在当前电脑执行脚本并查看返回给小智的结果...</pre>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 只读检视面板（内置/外部 MCP 工具） -->
+      <section id="readonlyPanel" class="readonly-panel hidden">
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2 id="roName" class="ro-title"></h2>
+              <span id="roBadge" class="tag"></span>
+            </div>
+          </div>
+          <p id="roDesc" class="ro-desc"></p>
+          <div class="mini-label" style="margin-top:14px">inputSchema (只读)</div>
+          <pre id="roSchema" class="output-box"></pre>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- 连接与外部 MCP 总览抽屉 -->
+  <div id="drawerBackdrop" class="backdrop hidden"></div>
+  <aside id="hubDrawer" class="drawer hidden">
+    <div class="drawer-head">
+      <h3>连接与外部 MCP 总览</h3>
+      <button id="btnCloseDrawer" class="btn btn-ghost btn-sm">关闭</button>
+    </div>
+    <div class="drawer-body">
+      <div class="card">
+        <div class="mini-label">COLO PLAY 局域网 MCP 接入地址</div>
+        <div class="copy-row">
+          <input id="hubMcpUrl" class="input mono" readonly>
+          <button id="btnCopyUrl" class="btn btn-primary btn-sm">复制</button>
+        </div>
+        <div id="hubFlags" class="muted-hint" style="margin-top:8px"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <span class="card-title">已聚合 MCP 服务列表</span>
+          <button id="btnReloadServers" class="btn btn-secondary btn-xs">热重载 mcpServers</button>
+        </div>
+        <div id="serverList" class="server-list"></div>
+        <div class="muted-hint" style="margin-top:10px">
+          编辑 <code>pc_agent/config.json</code> 中的 <code>mcpServers</code> 后点击热重载，无需重启或重编译 COLO PLAY ROM。
+        </div>
+      </div>
+    </div>
+  </aside>
+
+  <!-- 密钥登录弹层 -->
+  <div id="authModal" class="modal-mask hidden">
+    <div class="modal">
+      <h2>连接本机 MCP Hub</h2>
+      <p class="muted-hint">
+        工作台仅允许本机 <code>127.0.0.1</code> 访问。请输入 <code>pc_agent/config.json</code> 中的认证密钥（保存在当前浏览器标签页 <code>sessionStorage</code>）。
+      </p>
+      <input id="authTokenInput" class="input mono" type="password" placeholder="粘贴 config.json 中的 token">
+      <div id="authError" class="error-text hidden"></div>
+      <div class="modal-actions">
+        <button id="btnAuthSubmit" class="btn btn-primary btn-block">验证并进入工作台</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 轻提示 Toast -->
+  <div id="toast" class="toast hidden"></div>
+
+  <script src="/studio/app.js"></script>
+</body>
+</html>
