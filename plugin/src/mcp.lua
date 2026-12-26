@@ -1,17 +1,18 @@
 -------------------------------------------------------------------------------
--- mcp.lua — 小智 AI 动态 MCP 聚合代理（设备本机工具 + 远程标准 MCP 服务动态透传）
+-- mcp.lua — 小智 AI 动态 MCP 聚合代理（严格对齐 78/xiaozhi-esp32 协议）
 --
 -- 核心机制：
 -- 1. 保留极简设备本机工具（set_volume、get_device_info）
--- 2. 当小智 AI 请求 tools/list 时，通过 mcp_client 动态拉取远程标准 MCP 服务端暴露的
---    全部工具并与本机工具合并，按小智 8000 字节帧上限自动通过 nextCursor 分页返回
--- 3. 当小智 AI 调用 tools/call 时，本地工具就地执行，其余工具动态透传至远程 MCP 服务
+-- 2. 当小智 AI 请求 tools/list 时，优先使用预缓存（否则异步拉取）远程标准 MCP 服务端暴露的
+--    全部工具并与本机工具合并，规范化 inputSchema（规避 ColoX cjson 空数组变 {} 坑），
+--    按小智 8000 字节帧上限自动通过 nextCursor 分页返回（无下一页时省略 nextCursor）
+-- 3. 当小智 AI 调用 tools/call 时，本地工具就地执行，其余工具在异步协程中透传至远程 MCP 服务
 -------------------------------------------------------------------------------
 
 mcp = {
     PROTOCOL_VERSION = "2024-11-05",
     SERVER_NAME = "coloplay-xiaozhi-mcp",
-    SERVER_VERSION = "2.0.0",
+    SERVER_VERSION = "2.1.0",
 }
 
 local function make_result_reply(id, result)
@@ -45,6 +46,24 @@ local function make_tool_result(id, text, is_error)
     })
 end
 
+-- 规范化 JSON Schema：确保 properties 为 JSON Object，且不输出空的 required:{}
+function mcp.sanitize_schema(schema)
+    if mcp_client and mcp_client.sanitize_schema then
+        return mcp_client.sanitize_schema(schema)
+    end
+    if type(schema) ~= "table" then
+        return { type = "object", properties = {} }
+    end
+    local out = {
+        type = (type(schema.type) == "string" and #schema.type > 0) and schema.type or "object",
+        properties = (type(schema.properties) == "table") and schema.properties or {},
+    }
+    if type(schema.required) == "table" and #schema.required > 0 then
+        out.required = schema.required
+    end
+    return out
+end
+
 -- 设备本机最小工具集（其余电脑/家居/自定义工具均由远程标准 MCP 动态提供）
 function mcp.get_local_tools()
     return {
@@ -66,7 +85,7 @@ function mcp.get_local_tools()
         },
         {
             name = "get_device_info",
-            description = "查询 COLO PLAY 设备的本机网络地址、音量以及已配置的远程 MCP 服务地址状态。",
+            description = "查询 COLO PLAY 设备的本机网络地址、MAC、音量以及已配置的远程 MCP 服务地址状态。",
             inputSchema = {
                 type = "object",
                 properties = {},
@@ -79,22 +98,30 @@ local function is_local_tool(name)
     return name == "set_volume" or name == "get_device_info"
 end
 
--- 合并本机工具与远程标准 MCP 动态工具（远程离线时自动降级，不影响本机工具和语音对话）
+-- 合并本机工具与远程标准 MCP 动态工具（支持预缓存快速返回，远程离线时自动降级）
 function mcp.collect_all_tools(cfg, ctx)
     local merged = {}
     local seen = {}
     for _, t in ipairs(mcp.get_local_tools()) do
-        merged[#merged + 1] = t
+        merged[#merged + 1] = {
+            name = t.name,
+            description = t.description,
+            inputSchema = mcp.sanitize_schema(t.inputSchema),
+        }
         seen[t.name] = true
     end
 
     local client = (ctx and ctx.mcp_client) or mcp_client
     if client and type(cfg) == "table" and type(cfg.mcp_url) == "string" and #cfg.mcp_url > 0 then
-        local remote_tools = client.list_tools(cfg)
+        local remote_tools = client.list_tools(cfg, { use_cache = true, max_age = 30 })
         if type(remote_tools) == "table" then
             for _, t in ipairs(remote_tools) do
                 if type(t) == "table" and type(t.name) == "string" and not seen[t.name] then
-                    merged[#merged + 1] = t
+                    merged[#merged + 1] = {
+                        name = t.name,
+                        description = tostring(t.description or ""),
+                        inputSchema = mcp.sanitize_schema(t.inputSchema),
+                    }
                     seen[t.name] = true
                 end
             end
@@ -103,7 +130,7 @@ function mcp.collect_all_tools(cfg, ctx)
     return merged
 end
 
--- 按字节预算切分单页 tools/list 结果，避免超出小智 8000 字节帧上限
+-- 按字节预算切分单页 tools/list 结果，避免超出小智 8000 字节帧上限；无下一页时省略 nextCursor
 function mcp.paginate_tools(all_tools, cursor, max_bytes)
     max_bytes = tonumber(max_bytes) or 7200
     local start_idx = 1
@@ -156,9 +183,10 @@ function mcp.execute_tool(name, args, ctx)
         return true, "音量已设置为 " .. tostring(v)
     elseif name == "get_device_info" then
         local ip = (svcget and svcget("$wifi.ip")) or "未知"
+        local mac = (xz and xz.devid) or "未知"
         local vol = (xz and xz.vol) or 60
         local murl = (type(cfg.mcp_url) == "string" and #cfg.mcp_url > 0) and cfg.mcp_url or "未配置"
-        return true, "COLO PLAY IP:" .. tostring(ip) .. "，音量:" .. tostring(vol) .. "，远程 MCP:" .. murl
+        return true, "COLO PLAY IP:" .. tostring(ip) .. "，MAC:" .. tostring(mac) .. "，音量:" .. tostring(vol) .. "，远程 MCP:" .. murl
     end
 
     local client = (ctx and ctx.mcp_client) or mcp_client

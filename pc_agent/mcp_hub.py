@@ -20,9 +20,11 @@ import argparse
 import hmac
 import ipaddress
 import json
+import locale
 import logging
 import os
 import platform
+import re
 import secrets
 import socket
 import subprocess
@@ -93,20 +95,210 @@ def clamp_delay(value: Any, default: int = DEFAULT_DELAY_SECONDS) -> tuple[Optio
     return delay, None
 
 
-def detect_lan_ip() -> str:
-    """探测本机主局域网 IPv4 地址（仅用于日志与 UDP 局域网发现应答）。"""
+VIRTUAL_IFACE_KEYWORDS = (
+    "mihomo",
+    "clash",
+    "wintun",
+    "tun",
+    "tap",
+    "tailscale",
+    "vethernet",
+    "wsl",
+    "docker",
+    "hyper-v",
+    "vmware",
+    "virtualbox",
+    "loopback",
+    "zerotier",
+    "wireguard",
+    "hamachi",
+    "nordlynx",
+    "sangfor",
+)
+
+EXCLUDED_LAN_NETS = (
+    ipaddress.ip_network("198.18.0.0/15"),   # mihomo / Clash Fake-IP / TUN
+    ipaddress.ip_network("100.64.0.0/10"),   # Tailscale / CGNAT
+    ipaddress.ip_network("169.254.0.0/16"),  # APIPA Link-Local
+    ipaddress.ip_network("127.0.0.0/8"),     # Loopback
+)
+
+
+def is_virtual_interface_name(name: str) -> bool:
+    """判断网卡名称是否属于代理 TUN / 虚拟机 / 容器等虚拟网卡。"""
+    low = (name or "").lower()
+    for kw in VIRTUAL_IFACE_KEYWORDS:
+        if kw in low:
+            return True
+    return False
+
+
+def is_usable_lan_ip(ip_str: str) -> bool:
+    """判断 IPv4 地址是否为局域网设备真正可达的物理私网地址（排除 198.18/15、100.64/10、169.254/16、127/8）。"""
     try:
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-            s.connect(("192.0.2.1", 80))
-            ip = str(s.getsockname()[0])
-            if ip and not ip.startswith("127."):
-                return ip
+        addr = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return False
+    if not isinstance(addr, ipaddress.IPv4Address):
+        return False
+    if addr.is_multicast or addr.is_unspecified or addr.is_loopback or addr.is_link_local:
+        return False
+    for net in EXCLUDED_LAN_NETS:
+        if addr in net:
+            return False
+    return bool(addr.is_private)
+
+
+def parse_windows_ipconfig(text: str) -> list[dict[str, Any]]:
+    """解析 Windows `ipconfig` 输出（兼容中英文），提取网卡名、IPv4 地址与是否有默认网关。"""
+    adapters: list[dict[str, Any]] = []
+    cur_name: Optional[str] = None
+    cur_ips: list[str] = []
+    cur_gw = False
+
+    def flush() -> None:
+        if cur_name and cur_ips:
+            for ip in cur_ips:
+                adapters.append({"interface": cur_name, "ip": ip, "has_gateway": cur_gw})
+
+    for raw_line in text.splitlines():
+        line = raw_line.rstrip()
+        if not line:
+            continue
+        if not raw_line[0].isspace() and line.endswith(":"):
+            flush()
+            cur_name = line[:-1].strip()
+            cur_ips = []
+            cur_gw = False
+            continue
+        if cur_name is None:
+            continue
+        low = line.lower()
+        if "ipv4" in low or "ip address" in low:
+            m = re.search(r"(\d{1,3}(?:\.\d{1,3}){3})", line)
+            if m:
+                cur_ips.append(m.group(1))
+        elif "default gateway" in low or "默认网关" in line:
+            m = re.search(r"(\d{1,3}(?:\.\d{1,3}){3})", line)
+            if m and m.group(1) != "0.0.0.0":
+                cur_gw = True
+    flush()
+    return adapters
+
+
+def select_lan_candidates(adapters: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """过滤虚拟网卡与假 IP 后按真实局域网可达性排序（物理有网关 > 192.168.x.x > 10.x.x.x > 172.16-31.x.x）。"""
+    # 记录已明确归属于虚拟网卡（如 WSL / Hyper-V / mihomo / VMware）的 IP，避免被 host 兜底重复带入
+    virtual_ips: set[str] = set()
+    for item in adapters:
+        iface = str(item.get("interface") or "")
+        ip = str(item.get("ip") or "").strip()
+        if ip and is_virtual_interface_name(iface):
+            virtual_ips.add(ip)
+
+    seen: set[str] = set()
+    candidates: list[dict[str, Any]] = []
+    for item in adapters:
+        iface = str(item.get("interface") or "")
+        ip = str(item.get("ip") or "").strip()
+        has_gw = bool(item.get("has_gateway", False))
+        if not ip or ip in seen or ip in virtual_ips:
+            continue
+        if not is_usable_lan_ip(ip):
+            continue
+        if is_virtual_interface_name(iface):
+            continue
+        seen.add(ip)
+        candidates.append({"interface": iface or "LAN", "ip": ip, "has_gateway": has_gw})
+
+    def _rank(entry: dict[str, Any]) -> tuple[int, int, int, str]:
+        ip = entry["ip"]
+        iface_low = entry["interface"].lower()
+        gw_score = 0 if entry["has_gateway"] else 1
+        if ip.startswith("192.168."):
+            subnet_score = 0
+        elif ip.startswith("10."):
+            subnet_score = 1
+        else:
+            subnet_score = 2
+        # 优先有线以太网 / Wi-Fi 物理网卡
+        media_score = 0 if any(k in iface_low for k in ("ethernet", "以太网")) else (
+            1 if any(k in iface_low for k in ("wi-fi", "wifi", "wlan", "无线")) else 2
+        )
+        return (gw_score, subnet_score, media_score, ip)
+
+    candidates.sort(key=_rank)
+    return candidates
+
+
+def list_lan_ips() -> list[dict[str, Any]]:
+    """枚举本机所有真实可用的物理局域网 IPv4 地址（排除 mihomo/Clash 198.18.x.x、WSL/Hyper-V/Tailscale 等）。"""
+    adapters: list[dict[str, Any]] = []
+
+    if platform.system() == "Windows":
+        try:
+            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            proc = subprocess.run(
+                ["ipconfig"],
+                capture_output=True,
+                timeout=3,
+                shell=False,
+                creationflags=creationflags,
+            )
+            if proc.returncode == 0 and proc.stdout:
+                raw_bytes = proc.stdout
+                text = ""
+                try:
+                    import ctypes
+
+                    oem_cp = f"cp{ctypes.windll.kernel32.GetOEMCP()}"
+                    text = raw_bytes.decode(oem_cp, errors="replace")
+                except Exception:
+                    enc = locale.getpreferredencoding(False) or "mbcs"
+                    text = raw_bytes.decode(enc, errors="replace")
+                adapters.extend(parse_windows_ipconfig(text))
+        except Exception:
+            pass
+
+    # 补充标准库本机地址枚举（跨平台兜底，按同样规则过滤 198.18/15 等无效地址）
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip = str(info[4][0])
+            adapters.append({"interface": "host", "ip": ip, "has_gateway": False})
     except OSError:
         pass
-    try:
-        return socket.gethostbyname(socket.gethostname())
-    except OSError:
-        return "127.0.0.1"
+
+    return select_lan_candidates(adapters)
+
+
+def detect_lan_ip(*, peer_ip: Optional[str] = None) -> str:
+    """探测本机真实局域网 IPv4 地址；若传入局域网 peer_ip，优先使用系统路由表直达该设备的本机网卡 IP。"""
+    if peer_ip and is_usable_lan_ip(peer_ip):
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.connect((peer_ip, 9))
+                local_ip = str(s.getsockname()[0])
+                if is_usable_lan_ip(local_ip):
+                    return local_ip
+        except OSError:
+            pass
+
+    cands = list_lan_ips()
+    if cands:
+        return str(cands[0]["ip"])
+
+    # 兜底：UDP 路由探测（依然严格过滤 198.18.0.0/15 等代理虚拟网卡 IP）
+    for target in ("192.168.1.1", "192.168.0.1", "10.0.0.1"):
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.connect((target, 80))
+                ip = str(s.getsockname()[0])
+                if is_usable_lan_ip(ip):
+                    return ip
+        except OSError:
+            pass
+
+    return "127.0.0.1"
 
 
 def parse_sse_json_rpc(raw_text: str) -> Optional[dict[str, Any]]:
@@ -880,7 +1072,7 @@ class LanDiscoveryResponder:
                     is_probe = False
             if not is_probe:
                 continue
-            host = self.advertise_host or detect_lan_ip()
+            host = self.advertise_host or detect_lan_ip(peer_ip=client_ip)
             tools = self.aggregator.get_tools(force_refresh=False)
             reply = json.dumps(
                 {
@@ -1191,12 +1383,22 @@ def create_hub_server(
                     cats = hub.categorized_tools()
                     lan_ip = detect_lan_ip()
                     actual_port = int(self.server.server_address[1])
+                    lan_ips = [
+                        {
+                            "interface": item["interface"],
+                            "ip": item["ip"],
+                            "has_gateway": item["has_gateway"],
+                            "mcp_url": f"http://{item['ip']}:{actual_port}/mcp",
+                        }
+                        for item in list_lan_ips()
+                    ]
                     self._send_json(
                         200,
                         {
                             "ok": True,
                             "hub_info": {
                                 "lan_ip": lan_ip,
+                                "lan_ips": lan_ips,
                                 "port": actual_port,
                                 "mcp_url": f"http://{lan_ip}:{actual_port}/mcp",
                                 "dry_run": controller.dry_run,

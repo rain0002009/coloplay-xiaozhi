@@ -83,6 +83,19 @@ local function xz_apply_cfg_runtime(c)
     end
 end
 
+-- 联网前动态刷新一次硬件 Wi-Fi MAC，避免启动瞬间 Wi-Fi 未就绪误落入随机 MAC
+local function xz_refresh_devid()
+    if xz.cfg and type(xz.cfg.deviceid) == "string" and #xz.cfg.deviceid == 17 then
+        xz.devid = xz.cfg.deviceid:lower()
+        return
+    end
+    xz.devid = xz_mac()
+end
+
+function xz_in_conversation()
+    return xz.state == "connecting" or xz.state == "listening" or xz.state == "speaking"
+end
+
 -- 读取设备持久化 xiaozhi.cfg 并与默认值合并（同时兼容旧版 pc_host/pc_port/pc_token 字段平滑迁移）
 function xz_cfg_load()
     local raw = __cfgread and __cfgread("xiaozhi.cfg") or nil
@@ -181,11 +194,15 @@ function xz_http_poll()
 end
 
 function xz_ota()
+    xz_refresh_devid()
     if type(xz.cfg.direct_ws_url) == "string" and #xz.cfg.direct_ws_url > 0 then
         xz.cfg.url = xz.cfg.direct_ws_url
         xz.cfg.token = xz.cfg.direct_ws_token or ""
         xz.reauth = false
         xz.state = "ready"
+        if mcp_client and mcp_client.probe_async then
+            mcp_client.probe_async(xz.cfg)
+        end
         return
     end
 
@@ -255,6 +272,9 @@ function xz_ota()
 
         xz.reauth = false
         xz.state = "ready"
+        if mcp_client and mcp_client.probe_async then
+            mcp_client.probe_async(xz.cfg)
+        end
     end)
 end
 
@@ -389,7 +409,7 @@ function xz_config_enter()
     end
 end
 
--- 退出配置模式（关闭 TCP 配置端口监听，若改动了 OTA/WS 则自动刷新）
+-- 退出配置模式（关闭 TCP 配置端口监听，异步探测新 MCP 配置，若改动了 OTA/WS 则自动刷新）
 function xz_config_exit()
     if xz.state ~= "config" then return end
     pcall(cfgweb.stop)
@@ -398,14 +418,25 @@ function xz_config_exit()
         xz_ota()
     else
         xz.state = "ready"
+        if mcp_client and mcp_client.probe_async then
+            mcp_client.probe_async(xz.cfg)
+        end
     end
 end
 
 function xz_session_start()
     if xz.state ~= "ready" and xz.state ~= "error" then return end
+    xz_refresh_devid()
     if not xz.cfg.url or #xz.cfg.url == 0 then
         xz_ota()
         return
+    end
+
+    -- 建立 WebSocket 前并行预拉取一次远程 MCP 工具缓存，避免小智握手后 tools/list 首次超时
+    if mcp_client and mcp_client.probe_async and type(xz.cfg.mcp_url) == "string" and #xz.cfg.mcp_url > 0 then
+        if mcp_client.cached_tools == nil or (time() - (mcp_client.cached_at or 0)) > 30 then
+            mcp_client.probe_async(xz.cfg)
+        end
     end
 
     xz.state = "connecting"
@@ -510,17 +541,9 @@ function xz_session_start()
                         if mtype == "hello" then
                             xz.session_id = msg.session_id
                             sock.timeout = 30
-                            if type(msg.audio_params) == "table" and statctl then
-                                local sr = tonumber(msg.audio_params.sample_rate)
-                                local fd = tonumber(msg.audio_params.frame_duration)
-                                if sr and (sr == 16000 or sr == 24000 or sr == 48000 or sr == 8000 or sr == 12000) then
-                                    statctl("odrs", sr)
-                                end
-                                if fd and (fd == 5 or fd == 10 or fd == 20 or fd == 40 or fd == 60) then
-                                    statctl("oddm", fd)
-                                end
-                                statctl("orst", 1)
-                            end
+                            -- 严格对齐 COLO PLAY 原厂 16kHz 播放管线与 play_xiaozhi_2D6E83_u2.rom：
+                            -- Opus 编码本身采样率无关，16kHz 解码器可直接以原速原调解码 24kHz 下行流；
+                            -- 若改为 odrs=24000 会导致 16kHz I2S 播放变慢变粗、声音完全不像 xiaozhi.me 配置音色！
                             xz_listen_start()
                         elseif mtype == "stt" then
                             xz.thinking = true
@@ -574,6 +597,11 @@ end
 function xz_session_stop()
     xz.sess_gen = (xz.sess_gen or 0) + 1
     if xz.ws then
+        pcall(function()
+            if not xz.ws:isclosed() then
+                xz_send_json({ type = "abort", reason = "touch" })
+            end
+        end)
         xz_ws_cleanup()
     elseif xz.state == "connecting" then
         xz.state = "ready"
@@ -699,33 +727,50 @@ function _update()
         return
     end
 
-    -- 确认键（按键 1 或 4）：开始会话 / 打断播报
+    -- 对话中交互（connecting / listening / speaking）：
+    --   返回键（按键 0）单击立刻结束对话回到首页；确认键（1/4）打断 AI 播报；方向/旋钮调音量
+    if xz_in_conversation() then
+        if btnp(0) then
+            xz.t0 = -10
+            xz_session_stop()
+            xz_tick()
+            return
+        end
+        if (btnp(1) or btnp(4)) and xz.state == "speaking" then
+            xz_abort()
+        end
+        if btnp(2) or btnp(3) then
+            xz_set_volume((xz.vol or 60) + (btnp(3) and 5 or -5))
+        end
+        if btnp(5) or btnp(6) then
+            xz_set_volume((xz.vol or 60) + (btnp(6) and 5 or -5))
+        end
+        xz_tick()
+        return
+    end
+
+    -- 首页 / 错误页 / 激活页交互：
+    --   确认键（按键 1 或 4）开始语音对话；左键（按键 2）进入内置配置页；双击返回键退出插件回系统菜单
     if btnp(1) or btnp(4) then
         if xz.state == "ready" or xz.state == "error" then
             xz_session_start()
-        elseif xz.state == "speaking" then
-            xz_abort()
         end
     end
 
-    -- 首页/错误页按左键 (btn 2) 快速进入内置配置模式；对话中作为旋钮调音量
     if xz.state == "ready" or xz.state == "error" then
         if btnp(2) then
             xz_config_enter()
             return
         end
-    else
-        if btnp(2) or btnp(3) then
-            xz_set_volume((xz.vol or 60) + (btnp(3) and 5 or -5))
-        end
     end
+
     if btnp(5) or btnp(6) then
         xz_set_volume((xz.vol or 60) + (btnp(6) and 5 or -5))
     end
 
-    -- 双击按键 0（0.4s 内）：结束会话并返回 BIOS
+    -- 首页双击按键 0（0.5s 内）：安全退出插件回到 COLO PLAY 系统菜单，避免误退
     if btnp(0) then
-        if (time() - (xz.t0 or -10)) < 0.4 then
+        if (time() - (xz.t0 or -10)) < 0.5 then
             xz.t0 = -10
             cfgweb.stop()
             xz_session_stop()

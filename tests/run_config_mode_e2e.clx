@@ -56,6 +56,36 @@ function _update()
         else
             printh("E2E_EXIT_FAIL running=" .. tostring(cfgweb.running) .. " state=" .. tostring(xz.state))
         end
+
+        -- 验证对话中单击返回键（按键 0）立即发送 abort 并回到首页（不退回系统菜单）
+        local abort_sent = false
+        local toidle_called = false
+        local orig_btnp = btnp
+        local orig_toidle = toidle
+        xz.state = "listening"
+        xz.session_id = "sid_btn_test"
+        xz.ws = {
+            isclosed = function() return false end,
+            send = function(_, data)
+                if type(data) == "string" and data:find('"type":"abort"', 1, true) then
+                    abort_sent = true
+                end
+            end,
+            close = function() end,
+        }
+        toidle = function() toidle_called = true end
+        btnp = function(k) return k == 0 end
+        orig_update()
+        btnp = orig_btnp
+        toidle = orig_toidle
+
+        if abort_sent and xz.state == "ready" and not toidle_called then
+            printh("E2E_SINGLE_RETURN_EXIT_CHAT_OK")
+        else
+            printh("E2E_CONFIG_FAIL single_return_exit abort=" .. tostring(abort_sent) .. " state=" .. tostring(xz.state) .. " toidle=" .. tostring(toidle_called))
+            return
+        end
+
         done_emitted = true
         printh("E2E_CONFIG_ALL_PASSED")
     end

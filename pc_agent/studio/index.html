@@ -465,11 +465,12 @@ if __name__ == "__main__":
     </div>
     <div class="drawer-body">
       <div class="card">
-        <div class="mini-label">COLO PLAY 局域网 MCP 接入地址</div>
+        <div class="mini-label">COLO PLAY 局域网 MCP 接入地址（已自动排除 mihomo/WSL 等虚拟网卡）</div>
         <div class="copy-row">
           <input id="hubMcpUrl" class="input mono" readonly>
           <button id="btnCopyUrl" class="btn btn-primary btn-sm">复制</button>
         </div>
+        <div id="hubLanIps" class="server-list" style="margin-top:8px"></div>
         <div id="hubFlags" class="muted-hint" style="margin-top:8px"></div>
       </div>
 

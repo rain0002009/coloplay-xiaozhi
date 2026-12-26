@@ -7,6 +7,7 @@
 -- - 自动管理 Mcp-Session-Id 会话头，并在会话过期 (400/404) 时自动重新初始化一次
 -- - 同时携带 Authorization: Bearer <token> 与 X-Auth-Token: <token>（兼容各类标准 MCP 服务）
 -- - 同时解析 application/json 与 text/event-stream (SSE) 响应
+-- - 内置预缓存与连接状态跟踪（供首页展示 MCP 连接状态，避免小智握手时首次查询超时）
 -------------------------------------------------------------------------------
 
 mcp_client = {
@@ -15,18 +16,51 @@ mcp_client = {
     initialized_url = nil,
     req_seq = 0,
     cached_tools = nil,
+    cached_at = 0,
+    status = "unconfigured", -- unconfigured | checking | connected | error
+    probing = false,
     last_error = nil,
 }
+
+local function now_sec()
+    return (time and time()) or 0
+end
 
 function mcp_client.reset()
     mcp_client.session_id = nil
     mcp_client.initialized_url = nil
     mcp_client.cached_tools = nil
+    mcp_client.cached_at = 0
+    mcp_client.status = "unconfigured"
+    mcp_client.probing = false
     mcp_client.last_error = nil
 end
 
 local function is_configured(cfg)
     return type(cfg) == "table" and type(cfg.mcp_url) == "string" and #cfg.mcp_url > 0
+end
+
+-- 规整 inputSchema，规避 ColoX cjson 将空数组 required:[] 往返编码成 {} 的问题
+function mcp_client.sanitize_schema(schema)
+    if type(schema) ~= "table" then
+        return { type = "object", properties = {} }
+    end
+    local out = {
+        type = (type(schema.type) == "string" and #schema.type > 0) and schema.type or "object",
+        properties = (type(schema.properties) == "table") and schema.properties or {},
+    }
+    if type(schema.required) == "table" and #schema.required > 0 then
+        local req = {}
+        for i = 1, #schema.required do
+            if type(schema.required[i]) == "string" then
+                req[#req + 1] = schema.required[i]
+            end
+        end
+        if #req > 0 then
+            out.required = req
+        end
+    end
+    return out
 end
 
 local function make_headers(cfg)
@@ -72,7 +106,7 @@ local function post_jsonrpc(cfg, payload)
         url = cfg.mcp_url,
         headers = make_headers(cfg),
         body = cjson.encode(payload),
-        timeout = tonumber(cfg.mcp_timeout) or 8,
+        timeout = tonumber(cfg.mcp_timeout) or 6,
     })
     if not resp then
         return nil, nil, "无法连接 MCP 服务: " .. tostring(err)
@@ -97,6 +131,7 @@ end
 -- 确保与远程 MCP 服务完成 initialize + notifications/initialized 握手
 function mcp_client.ensure_initialized(cfg)
     if not is_configured(cfg) then
+        mcp_client.status = "unconfigured"
         return false, "未配置 MCP 服务地址"
     end
     if mcp_client.initialized_url == cfg.mcp_url then
@@ -114,13 +149,14 @@ function mcp_client.ensure_initialized(cfg)
             capabilities = {},
             clientInfo = {
                 name = "coloplay-xiaozhi-mcp",
-                version = "2.0.0",
+                version = "2.1.0",
             },
         },
     })
     if err or not obj or obj.error then
         local msg = err or (obj and obj.error and obj.error.message) or ("initialize 失败 (" .. tostring(status) .. ")")
         mcp_client.last_error = msg
+        mcp_client.status = "error"
         return false, msg
     end
 
@@ -156,10 +192,12 @@ local function rpc_call(cfg, method, params)
         else
             if err then
                 mcp_client.last_error = err
+                mcp_client.status = "error"
                 return nil, err
             end
             if not obj then
                 mcp_client.last_error = "MCP 返回空响应"
+                mcp_client.status = "error"
                 return nil, mcp_client.last_error
             end
             if obj.error then
@@ -171,14 +209,25 @@ local function rpc_call(cfg, method, params)
             return obj.result, nil
         end
     end
+    mcp_client.status = "error"
     return nil, "MCP 请求重试失败"
 end
 
--- 动态拉取远程标准 MCP 服务暴露的工具列表（受 mcp_max_tools 内存上限保护）
-function mcp_client.list_tools(cfg)
+-- 动态拉取远程标准 MCP 服务暴露的工具列表（支持预缓存命中与 mcp_max_tools 内存上限保护）
+function mcp_client.list_tools(cfg, opts)
     if not is_configured(cfg) then
         mcp_client.cached_tools = {}
+        mcp_client.cached_at = 0
+        mcp_client.status = "unconfigured"
         return {}, nil
+    end
+
+    opts = type(opts) == "table" and opts or {}
+    local max_age = tonumber(opts.max_age) or 30
+    if opts.use_cache and type(mcp_client.cached_tools) == "table" and mcp_client.initialized_url == cfg.mcp_url then
+        if (now_sec() - (mcp_client.cached_at or 0)) < max_age then
+            return mcp_client.cached_tools, nil
+        end
     end
 
     local max_tools = tonumber(cfg.mcp_max_tools) or 24
@@ -191,6 +240,7 @@ function mcp_client.list_tools(cfg)
         end
         local res, err = rpc_call(cfg, "tools/list", params)
         if not res then
+            mcp_client.status = "error"
             return nil, err
         end
         if type(res.tools) == "table" then
@@ -199,10 +249,12 @@ function mcp_client.list_tools(cfg)
                     tools[#tools + 1] = {
                         name = t.name,
                         description = tostring(t.description or ""),
-                        inputSchema = (type(t.inputSchema) == "table") and t.inputSchema or { type = "object", properties = {} },
+                        inputSchema = mcp_client.sanitize_schema(t.inputSchema),
                     }
                     if #tools >= max_tools then
                         mcp_client.cached_tools = tools
+                        mcp_client.cached_at = now_sec()
+                        mcp_client.status = "connected"
                         return tools, nil
                     end
                 end
@@ -213,7 +265,32 @@ function mcp_client.list_tools(cfg)
     end
 
     mcp_client.cached_tools = tools
+    mcp_client.cached_at = now_sec()
+    mcp_client.status = "connected"
     return tools, nil
+end
+
+-- 后台异步探测并预缓存远程 MCP 工具（不阻塞 UI 与 WebSocket 握手）
+function mcp_client.probe_async(cfg)
+    if not is_configured(cfg) then
+        mcp_client.status = "unconfigured"
+        mcp_client.cached_tools = nil
+        mcp_client.cached_at = 0
+        return
+    end
+    if mcp_client.probing then return end
+    if not copas or not copas.addthread then return end
+
+    mcp_client.probing = true
+    if mcp_client.status ~= "connected" then
+        mcp_client.status = "checking"
+    end
+    pcall(copas.addthread, function()
+        pcall(function()
+            mcp_client.list_tools(cfg, { use_cache = false })
+        end)
+        mcp_client.probing = false
+    end)
 end
 
 -- 将小智 AI 的 tools/call 透传到远程标准 MCP 服务
@@ -229,6 +306,7 @@ function mcp_client.call_tool(cfg, name, args)
         return false, "调用 MCP 工具 " .. tostring(name) .. " 失败: " .. tostring(err)
     end
 
+    mcp_client.status = "connected"
     local is_err = (res.isError == true)
     local parts = {}
     if type(res.content) == "table" then

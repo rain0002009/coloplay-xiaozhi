@@ -1069,6 +1069,29 @@ func Run(args Args) (any, error) {
   function renderDrawer() {
     const info = (state.overview && state.overview.hub_info) || {};
     $("hubMcpUrl").value = info.mcp_url || "";
+    const lanIps = Array.isArray(info.lan_ips) ? info.lan_ips : [];
+    const lanBox = $("hubLanIps");
+    if (lanBox) {
+      if (lanIps.length) {
+        lanBox.innerHTML = lanIps
+          .map(
+            (item) => `
+          <div class="server-row" style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+            <div style="min-width:0">
+              <div class="mono" style="font-size:12px">${escapeHtml(item.mcp_url)}</div>
+              <div class="muted-hint">${escapeHtml(item.interface)}${item.has_gateway ? " · 默认网关网卡" : ""}</div>
+            </div>
+            <button class="btn btn-ghost btn-xs" data-copy-lan="${escapeHtml(item.mcp_url)}">复制</button>
+          </div>`
+          )
+          .join("");
+        lanBox.querySelectorAll("[data-copy-lan]").forEach((btn) => {
+          btn.addEventListener("click", () => copyText(btn.dataset.copyLan, "已复制该局域网 MCP 地址"));
+        });
+      } else {
+        lanBox.innerHTML = `<div class="muted-hint">未检测到物理局域网 IPv4，请检查电脑网络连接。</div>`;
+      }
+    }
     $("hubFlags").textContent = `模式：${info.dry_run ? "安全演练 (--dry-run)" : "正常运行"} · 局域网访问限制：${info.lan_only ? "开启" : "关闭"}`;
     const servers = (state.overview && state.overview.servers) || [];
     $("serverList").innerHTML = servers.map((s) => `

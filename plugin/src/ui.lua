@@ -165,11 +165,34 @@ function xzui_home()
         xzui_printc(xzui_trunc("出错: " .. tostring(xz.err or ""), 200, 16), 142, xzui.pal.warn, 16)
     end
 
-    local mcp_hint = (xz.cfg and type(xz.cfg.mcp_url) == "string" and #xz.cfg.mcp_url > 0)
-        and ("MCP " .. xz.cfg.mcp_url:gsub("^https?://", ""))
-        or "MCP 未配置(按左键)"
-    xzui_printc(xzui_trunc(mcp_hint, 184, 16), 168, xzui.pal.dim, 16)
-    xzui_printc(xzui_trunc(xz.devid or "", 170, 8), 196, xzui.pal.dim, 8)
+    -- 首页实时 MCP 状态显示（连接状态 + 远程工具数量）
+    local mcp_txt = "MCP: 未配置(按左键)"
+    local mcp_col = xzui.pal.dim
+    local has_url = xz.cfg and type(xz.cfg.mcp_url) == "string" and #xz.cfg.mcp_url > 0
+    if has_url then
+        local st = mcp_client and mcp_client.status or "checking"
+        if st == "connected" then
+            local cnt = (type(mcp_client.cached_tools) == "table") and #mcp_client.cached_tools or 0
+            mcp_txt = "MCP: 已连 (" .. tostring(cnt) .. "工具)"
+            mcp_col = xzui.pal.acnt
+        elseif st == "checking" then
+            mcp_txt = "MCP: 检测连接中..."
+            mcp_col = xzui.pal.dim
+        elseif st == "error" then
+            mcp_txt = "MCP: 连接失败(按左键)"
+            mcp_col = xzui.pal.warn
+        else
+            mcp_txt = "MCP: " .. xz.cfg.mcp_url:gsub("^https?://", "")
+            mcp_col = xzui.pal.dim
+        end
+    end
+    xzui_printc(xzui_trunc(mcp_txt, 192, 16), 166, mcp_col, 16)
+
+    if xz.t0 and (time() - xz.t0) < 0.5 then
+        xzui_printc("再按返回退出插件", 192, xzui.pal.warn, 16)
+    else
+        xzui_printc(xzui_trunc("MAC " .. tostring(xz.devid or ""), 180, 8), 196, xzui.pal.dim, 8)
+    end
 end
 
 -- 运行时配置模式页面：展示浏览器访问地址 + 局域网自动发现结果 + 异常诊断信息
@@ -215,10 +238,11 @@ function xzui_config()
     end
 
     if hub then
-        xzui_printc("确认:应用发现  返回:退出", 174, xzui.pal.txt, 16)
+        xzui_printc("确认:应用发现  返回:退出", 170, xzui.pal.txt, 16)
     else
-        xzui_printc("确认:重扫  返回:退出", 174, xzui.pal.dim, 16)
+        xzui_printc("确认:重扫  返回:退出", 170, xzui.pal.dim, 16)
     end
+    xzui_printc(xzui_trunc("MAC " .. tostring(xz.devid or ""), 180, 8), 196, xzui.pal.dim, 8)
 end
 
 function xzui_activate()
@@ -234,7 +258,7 @@ function xzui_activate()
     xzui_printc("xiaozhi.me 输入激活码", 142, xzui.pal.txt, 16)
     local dots = string.rep(".", (math.floor(xzui.anim / 12) % 3) + 1)
     xzui_printc("等待绑定中" .. dots, 168, xzui.pal.dim, 16)
-    xzui_printc(xzui_trunc(xz.devid or "", 170, 8), 198, xzui.pal.dim, 8)
+    xzui_printc(xzui_trunc("MAC " .. tostring(xz.devid or ""), 180, 8), 198, xzui.pal.dim, 8)
 end
 
 function xzui_chat()
@@ -260,7 +284,7 @@ function xzui_chat()
     xzui_draw_pc_banner()
 
     local top_y = (xz.pc_notice and #xz.pc_notice > 0) and 58 or 38
-    local cur_y = 212
+    local cur_y = 200
     for idx = #xz.msgs, 1, -1 do
         local m = xz.msgs[idx]
         local maxw = (m.who == "sys") and 196 or 168
@@ -294,6 +318,11 @@ function xzui_chat()
             end
         end
         cur_y = box_y0 - 4
+    end
+
+    -- 底部按键操作提示（清晰引导单按返回键退出对话）
+    if not (xz.vol_t and (time() - xz.vol_t) < 1.5) then
+        xzui_printc("确认:打断  返回:退出", 206, xzui.pal.dim, 16)
     end
 end
 

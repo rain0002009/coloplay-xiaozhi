@@ -202,6 +202,7 @@ function cfgweb.render_html(cfg, notice)
     local banner = (type(notice) == "string" and #notice > 0)
         and ('<div class="ok">' .. html_escape(notice) .. '</div>') or ""
 
+    local devid = (xz and type(xz.devid) == "string" and #xz.devid > 0) and xz.devid or "未知"
     return table.concat({
         '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">',
         '<meta name="viewport" content="width=device-width,initial-scale=1">',
@@ -213,7 +214,8 @@ function cfgweb.render_html(cfg, notice)
         '.btn{background:#00cabe;color:#081216}.btn2{background:#2d3748;color:#e4e8ee;margin-right:8px}',
         '.ok{background:#123c36;border:1px solid #00cabe;padding:8px;border-radius:6px;margin:10px 0}',
         '.box{background:#181e29;padding:12px;border-radius:8px;margin-top:10px;font-size:13px}</style></head><body>',
-        '<h2>COLO PLAY 小智 MCP 配置</h2>', banner,
+        '<h2>COLO PLAY 小智 MCP 配置</h2>',
+        '<div style="font-size:12px;color:#9aa4b4">设备 Device-Id (MAC): <code style="color:#00cabe">', html_escape(devid), '</code>（请与 xiaozhi.me 绑定设备核对）</div>', banner,
         '<div class="box"><button class="btn2" type="button" onclick="scan()">扫描局域网 MCP Hub</button>',
         '<button class="btn2" type="button" onclick="testMcp()">测试 MCP 连接</button>',
         '<div id="msg" style="margin-top:8px;color:#9aa4b4">点击扫描可自动填入电脑 MCP 地址</div></div>',
@@ -266,6 +268,7 @@ function cfgweb.handle_http_request(method, path, body, ctx)
     elseif method == "GET" and path == "/api/config" then
         return http_response(200, "OK", "application/json; charset=utf-8", cjson.encode({
             ok = true,
+            device_id = (xz and xz.devid) or "",
             mcp_url = cfg.mcp_url or "",
             mcp_token_set = (type(cfg.mcp_token) == "string" and #cfg.mcp_token > 0),
             ota_url = cfg.ota_url or "",

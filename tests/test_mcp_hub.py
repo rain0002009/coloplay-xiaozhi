@@ -346,6 +346,59 @@ class TestStandardMcpHub(unittest.TestCase):
         finally:
             responder.stop()
 
+    def test_detect_real_physical_lan_ip_excludes_virtual_adapters(self) -> None:
+        # 1. 排除 mihomo 198.18.0.1、Tailscale 100.64/10、APIPA 169.254/16、回环 127/8
+        self.assertFalse(hub.is_usable_lan_ip("198.18.0.1"))
+        self.assertFalse(hub.is_usable_lan_ip("198.19.255.1"))
+        self.assertFalse(hub.is_usable_lan_ip("100.64.0.5"))
+        self.assertFalse(hub.is_usable_lan_ip("100.100.1.2"))
+        self.assertFalse(hub.is_usable_lan_ip("169.254.179.143"))
+        self.assertFalse(hub.is_usable_lan_ip("127.0.0.1"))
+        self.assertTrue(hub.is_usable_lan_ip("192.168.50.3"))
+        self.assertTrue(hub.is_usable_lan_ip("10.0.0.8"))
+
+        # 2. 解析含 mihomo + WSL vEthernet + 以太网 + WLAN 的 Windows ipconfig 输出，确保选出物理网关网卡 192.168.50.3
+        sample_ipconfig = """
+Windows IP 配置
+
+未知适配器 mihomo:
+
+   IPv4 地址 . . . . . . . . . . . . : 198.18.0.1
+   子网掩码  . . . . . . . . . . . . : 255.255.255.252
+   默认网关. . . . . . . . . . . . . : 198.18.0.2
+
+以太网适配器 vEthernet (WSL (Hyper-V firewall)):
+
+   IPv4 地址 . . . . . . . . . . . . : 172.29.144.1
+   子网掩码  . . . . . . . . . . . . : 255.255.240.0
+   默认网关. . . . . . . . . . . . . :
+
+无线局域网适配器 WLAN:
+
+   IPv4 地址 . . . . . . . . . . . . : 192.168.50.59
+   子网掩码  . . . . . . . . . . . . : 255.255.255.0
+   默认网关. . . . . . . . . . . . . : 192.168.50.1
+
+以太网适配器 以太网:
+
+   IPv4 地址 . . . . . . . . . . . . : 192.168.50.3
+   子网掩码  . . . . . . . . . . . . : 255.255.255.0
+   默认网关. . . . . . . . . . . . . : 198.18.0.2
+   默认网关. . . . . . . . . . . . . : 192.168.50.1
+"""
+        parsed = hub.parse_windows_ipconfig(sample_ipconfig)
+        # 加上 host 兜底模拟 WSL IP 重复出现，确保依然被过滤
+        parsed.append({"interface": "host", "ip": "172.29.144.1", "has_gateway": False})
+        ranked = hub.select_lan_candidates(parsed)
+        ips = [x["ip"] for x in ranked]
+        self.assertEqual(ips, ["192.168.50.3", "192.168.50.59"])
+        self.assertTrue(ranked[0]["has_gateway"])
+
+        # 3. 确认本机实测 detect_lan_ip() 不会选出 mihomo 198.18.x.x
+        detected = hub.detect_lan_ip()
+        self.assertFalse(detected.startswith("198.18."), f"错误选出了 mihomo 虚拟 IP: {detected}")
+        self.assertFalse(detected.startswith("198.19."), f"错误选出了代理虚拟 IP: {detected}")
+
 
 if __name__ == "__main__":
     unittest.main()

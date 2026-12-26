@@ -232,22 +232,23 @@ try {
     Write-Host "[OK] 已写入用户启动目录自启脚本: $startupVbs (无窗口)" -ForegroundColor Green
 }
 
-# 5. 配置仅限局域网的 Windows 防火墙规则（TCP MCP 端口 + UDP 发现端口）
+# 5. 配置仅限局域网的 Windows 防火墙规则（同时覆盖 Private 与 Public，严格限制 LocalSubnet）
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
     [Security.Principal.WindowsBuiltInRole]::Administrator
 )
+$tcpRule = "ColoPlay Xiaozhi MCP Hub (LAN TCP $Port)"
+$udpRule = "ColoPlay Xiaozhi MCP Discovery (LAN UDP $DiscoveryPort)"
 if ($isAdmin) {
-    $tcpRule = "ColoPlay Xiaozhi MCP Hub (LAN TCP $Port)"
     Get-NetFirewallRule -DisplayName $tcpRule -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue
-    New-NetFirewallRule -DisplayName $tcpRule -Direction Inbound -Action Allow -Protocol TCP -LocalPort $Port -RemoteAddress LocalSubnet -Profile Private | Out-Null
+    New-NetFirewallRule -DisplayName $tcpRule -Direction Inbound -Action Allow -Protocol TCP -LocalPort $Port -RemoteAddress LocalSubnet -Profile Private,Public | Out-Null
     if ($DiscoveryPort -gt 0) {
-        $udpRule = "ColoPlay Xiaozhi MCP Discovery (LAN UDP $DiscoveryPort)"
         Get-NetFirewallRule -DisplayName $udpRule -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue
-        New-NetFirewallRule -DisplayName $udpRule -Direction Inbound -Action Allow -Protocol UDP -LocalPort $DiscoveryPort -RemoteAddress LocalSubnet -Profile Private | Out-Null
+        New-NetFirewallRule -DisplayName $udpRule -Direction Inbound -Action Allow -Protocol UDP -LocalPort $DiscoveryPort -RemoteAddress LocalSubnet -Profile Private,Public | Out-Null
     }
-    Write-Host "[OK] 已添加仅限局域网的防火墙规则: TCP $Port / UDP $DiscoveryPort (Private / LocalSubnet)" -ForegroundColor Green
+    Write-Host "[OK] 已添加仅限局域网的防火墙规则: TCP $Port / UDP $DiscoveryPort (Private,Public / LocalSubnet)" -ForegroundColor Green
 } else {
-    Write-Host "[提示] 非管理员权限跳过防火墙配置。如局域网设备无法连接，请以管理员权限放行 TCP $Port 与 UDP $DiscoveryPort (仅 LocalSubnet)。" -ForegroundColor Yellow
+    Write-Host "[提示] 当前非管理员权限，已跳过防火墙配置。若 COLO PLAY 无法连接本机，请以管理员身份运行 PowerShell 执行以下一键放行命令（仅限局域网 LocalSubnet）：" -ForegroundColor Yellow
+    Write-Host "  New-NetFirewallRule -DisplayName '$tcpRule' -Direction Inbound -Action Allow -Protocol TCP -LocalPort $Port -RemoteAddress LocalSubnet -Profile Private,Public; New-NetFirewallRule -DisplayName '$udpRule' -Direction Inbound -Action Allow -Protocol UDP -LocalPort $DiscoveryPort -RemoteAddress LocalSubnet -Profile Private,Public" -ForegroundColor White
 }
 
 # 6. -StartNow：先温和结束旧进程，拉起无窗口后台服务，并轮询 /health 做真实健康检查
@@ -289,14 +290,51 @@ if ($StartNow) {
     }
 }
 
-$lanIp = (Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
-    Where-Object { $_.IPAddress -notlike "127.*" -and $_.IPAddress -notlike "169.254.*" -and $_.PrefixOrigin -ne "WellKnown" } |
-    Select-Object -First 1 -ExpandProperty IPAddress)
-if (-not $lanIp) { $lanIp = "192.168.1.100" }
+function Resolve-PhysicalLanIps {
+    $virtualPattern = 'mihomo|clash|wintun|\btun\b|\btap\b|tailscale|vethernet|wsl|docker|hyper-v|vmware|virtualbox|loopback|zerotier|wireguard'
+    $gwIfaces = New-Object System.Collections.Generic.HashSet[int]
+    Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | ForEach-Object {
+        if ($_.NextHop -and $_.NextHop -ne '0.0.0.0' -and $_.NextHop -notlike '198.18.*' -and $_.NextHop -notlike '198.19.*') {
+            [void]$gwIfaces.Add([int]$_.InterfaceIndex)
+        }
+    }
+
+    $candidates = Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object {
+        $ip = $_.IPAddress
+        $alias = $_.InterfaceAlias
+        $ip -and
+        $ip -notlike '127.*' -and
+        $ip -notlike '169.254.*' -and
+        $ip -notlike '198.18.*' -and
+        $ip -notlike '198.19.*' -and
+        $ip -notmatch '^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.' -and
+        $_.PrefixOrigin -ne 'WellKnown' -and
+        ($alias -notmatch $virtualPattern)
+    } | ForEach-Object {
+        $ip = $_.IPAddress
+        $hasGw = $gwIfaces.Contains([int]$_.InterfaceIndex)
+        $subRank = if ($ip -like '192.168.*') { 0 } elseif ($ip -like '10.*') { 1 } else { 2 }
+        [PSCustomObject]@{
+            Interface = $_.InterfaceAlias
+            IPAddress = $ip
+            HasGw     = $hasGw
+            SortKey   = "{0}_{1}_{2}" -f ($(if ($hasGw) { 0 } else { 1 })), $subRank, $ip
+        }
+    } | Sort-Object SortKey
+
+    return @($candidates)
+}
+
+$lanCandidates = Resolve-PhysicalLanIps
+$lanIp = if ($lanCandidates.Count -gt 0) { $lanCandidates[0].IPAddress } else { "192.168.1.100" }
 
 Write-Host ""
 Write-Host "=== 无需重新编译 ROM！在 COLO PLAY 插件配置页填写以下信息即可 ===" -ForegroundColor Cyan
 Write-Host "  MCP 服务地址 : http://${lanIp}:${Port}/mcp  (也支持在配置页一键自动发现)"
+if ($lanCandidates.Count -gt 1) {
+    $others = ($lanCandidates | Select-Object -Skip 1 | ForEach-Object { "$($_.Interface): http://$($_.IPAddress):${Port}/mcp" }) -join " | "
+    Write-Host "  备用局域网地址: $others"
+}
 Write-Host "  认证密钥     : $($cfg.token)"
 Write-Host "  脚本工作台   : http://127.0.0.1:${Port}/  (仅本机访问，支持 Python/Go/Node.js 可视化发布 MCP 工具)"
 Write-Host "  扩展外部 MCP : 编辑 $configPath 中的 mcpServers 字段后重启或 POST /api/mcp/reload"

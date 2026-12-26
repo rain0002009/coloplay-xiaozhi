@@ -128,7 +128,12 @@ local function run_all_tests()
     -- 3. mcp.lua: initialize / server/discover fallback / 动态聚合 tools/list
     replies = {}
     mcp.handle_payload({ jsonrpc = "2.0", id = 1, method = "initialize", params = {} }, send_reply, ctx)
-    check("mcp initialize", #replies == 1 and replies[1].result.protocolVersion == "2024-11-05")
+    local init_json = cjson.encode({ session_id = "sess_xyz", type = "mcp", payload = replies[1] })
+    check("mcp initialize matches 78/xiaozhi-esp32 schema with object capabilities.tools",
+        #replies == 1 and replies[1].result.protocolVersion == "2024-11-05" and
+        init_json:find('"session_id":"sess_xyz"', 1, true) ~= nil and
+        init_json:find('"tools":{}', 1, true) ~= nil and
+        init_json:find('"tools":[]', 1, true) == nil, init_json)
 
     replies = {}
     mcp.handle_payload({ jsonrpc = "2.0", id = 10000, method = "server/discover", params = {} }, send_reply, ctx)
@@ -136,12 +141,25 @@ local function run_all_tests()
 
     replies = {}
     mcp.handle_payload({ jsonrpc = "2.0", id = 2, method = "tools/list", params = {} }, send_reply, ctx)
+    local list_json = cjson.encode({ session_id = "sess_xyz", type = "mcp", payload = replies[1] })
     local listed = replies[1] and replies[1].result and replies[1].result.tools or {}
     local by_name = {}
     for _, t in ipairs(listed) do by_name[t.name] = t end
     check("mcp tools/list merges local + dynamic remote tools",
         by_name["set_volume"] ~= nil and by_name["get_device_info"] ~= nil and
         by_name["shutdown_pc"] ~= nil and by_name["demo_echo_note"] ~= nil and by_name["ha_turn_on_light"] ~= nil)
+    check("mcp tools/list cjson encodes empty properties as {} (not []) and omits nextCursor on last page",
+        list_json:find('"properties":{}', 1, true) ~= nil and
+        list_json:find('"properties":[]', 1, true) == nil and
+        list_json:find('"required":{}', 1, true) == nil and
+        list_json:find('"nextCursor"', 1, true) == nil, list_json)
+
+    -- 校验空 required:[] 经 decode -> sanitize_schema -> encode 后绝不会变成 "required":{}
+    local raw_empty_req = cjson_safe.decode('{"type":"object","properties":{},"required":[]}')
+    local clean_schema_json = cjson.encode(mcp.sanitize_schema(raw_empty_req))
+    check("mcp sanitize_schema drops empty required array",
+        clean_schema_json:find('"properties":{}', 1, true) ~= nil and
+        clean_schema_json:find('"required"', 1, true) == nil, clean_schema_json)
 
     -- 校验小智 8000 字节分页逻辑
     local page1, p1err = mcp.paginate_tools(listed, nil, 480)
