@@ -3,6 +3,7 @@
     一键初始化 pc_agent/config.json、配置 Windows 无窗口开机自启，并放行局域网 MCP Hub 防火墙端口。
 .EXAMPLE
     .\pc_agent\install_autostart.ps1 -StartNow
+    .\pc_agent\install_autostart.ps1 -PythonExe "C:\Python312\pythonw.exe" -StartNow
 #>
 [CmdletBinding()]
 param(
@@ -17,25 +18,145 @@ $ErrorActionPreference = "Stop"
 $agentDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $configPath = Join-Path $agentDir "config.json"
 $hubScript = Join-Path $agentDir "mcp_hub.py"
+$logPath = Join-Path $agentDir "mcp_hub.log"
 $vbsPath = Join-Path $agentDir "run_hidden.vbs"
 $taskName = "ColoPlayXiaozhiMcpHub"
 
-# 1. 查找 Python（优先 pythonw.exe 以便无窗口运行）
-if (-not $PythonExe) {
-    foreach ($candidate in @("pythonw.exe", "python.exe", "py.exe")) {
-        $cmd = Get-Command $candidate -ErrorAction SilentlyContinue
-        if ($cmd) {
-            $PythonExe = $cmd.Source
-            break
-        }
+function Test-IsShimOrStubPath {
+    param([string]$PathToCheck)
+    if (-not $PathToCheck) { return $true }
+    if ($PathToCheck -match '(?i)\\WindowsApps\\' -or $PathToCheck -match '(?i)\\mise\\shims\\' -or $PathToCheck -match '(?i)\\shims\\') {
+        return $true
     }
-}
-if (-not $PythonExe) {
-    throw "未找到 Python 3。请先安装 Python 3（或通过 -PythonExe 指定路径）。"
+    return $false
 }
 
+function Invoke-PythonRealPathProbe {
+    param(
+        [string]$CandidateExe,
+        [string[]]$ExtraArgs = @()
+    )
+    if (-not $CandidateExe -or -not (Test-Path -LiteralPath $CandidateExe)) {
+        return $null
+    }
+    $probeCode = "import os, sys; p = os.path.realpath(sys.executable); pw = os.path.join(os.path.dirname(p), 'pythonw.exe'); print(pw if os.path.exists(pw) else p)"
+    try {
+        $argsList = @()
+        if ($ExtraArgs) { $argsList += $ExtraArgs }
+        $argsList += @("-c", $probeCode)
+        $out = & $CandidateExe @argsList 2>$null
+        if ($LASTEXITCODE -ne 0 -or -not $out) {
+            return $null
+        }
+        $resolved = (($out | Select-Object -First 1) -as [string]).Trim()
+        if ($resolved -and (Test-Path -LiteralPath $resolved) -and -not (Test-IsShimOrStubPath $resolved)) {
+            return $resolved
+        }
+    } catch {
+        return $null
+    }
+    return $null
+}
+
+function Resolve-RealPythonExe {
+    param([string]$ExplicitExe)
+
+    # 1. 若用户显式传入 -PythonExe
+    if ($ExplicitExe) {
+        if (-not (Test-Path -LiteralPath $ExplicitExe)) {
+            throw "指定的 -PythonExe 不存在: $ExplicitExe"
+        }
+        $fullExplicit = (Resolve-Path -LiteralPath $ExplicitExe).Path
+        # 若显式传入的是真实 pythonw.exe，直接校验非 shim/stub 后使用
+        if (([IO.Path]::GetFileName($fullExplicit) -ieq "pythonw.exe") -and -not (Test-IsShimOrStubPath $fullExplicit)) {
+            return $fullExplicit
+        }
+        $probed = Invoke-PythonRealPathProbe -CandidateExe $fullExplicit
+        if ($probed) { return $probed }
+        if (-not (Test-IsShimOrStubPath $fullExplicit)) {
+            return $fullExplicit
+        }
+        throw "指定的 -PythonExe 是 shim 或 WindowsApps 假入口，无法通过 wscript 静默启动: $ExplicitExe"
+    }
+
+    # 2. 优先通过 PATH 中的 py -3 / python / python3 执行 probe 解析底层真实 pythonw.exe
+    foreach ($spec in @(
+        @{ Name = "py.exe"; Args = @("-3") },
+        @{ Name = "python.exe"; Args = @() },
+        @{ Name = "python3.exe"; Args = @() }
+    )) {
+        $cmd = Get-Command $spec.Name -ErrorAction SilentlyContinue
+        if ($cmd -and $cmd.Source) {
+            $probed = Invoke-PythonRealPathProbe -CandidateExe $cmd.Source -ExtraArgs $spec.Args
+            if ($probed) { return $probed }
+        }
+    }
+
+    # 3. 兼容 mise 安装但未全局激活的场景：优先查询 `mise where python` 与 mise\installs\python
+    $miseCmd = Get-Command "mise" -ErrorAction SilentlyContinue
+    if ($miseCmd) {
+        try {
+            $miseDir = (& $miseCmd.Source where python 2>$null | Select-Object -First 1)
+            if ($miseDir) {
+                $miseDir = $miseDir.Trim()
+                $misePy = Join-Path $miseDir "python.exe"
+                $probed = Invoke-PythonRealPathProbe -CandidateExe $misePy
+                if ($probed) { return $probed }
+            }
+        } catch {}
+    }
+
+    $miseInstalls = Join-Path $env:LOCALAPPDATA "mise\installs\python"
+    if (Test-Path -LiteralPath $miseInstalls) {
+        $dirs = Get-ChildItem -LiteralPath $miseInstalls -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending
+        foreach ($d in $dirs) {
+            $probed = Invoke-PythonRealPathProbe -CandidateExe (Join-Path $d.FullName "python.exe")
+            if ($probed) { return $probed }
+        }
+    }
+
+    # 4. 兜底扫描常见 Windows Python 安装目录
+    $fallbackGlobs = @(
+        (Join-Path $env:LOCALAPPDATA "Programs\Python\Python*\python.exe"),
+        "C:\Python*\python.exe",
+        "C:\Program Files\Python*\python.exe"
+    )
+    foreach ($glob in $fallbackGlobs) {
+        $hits = Get-Item -Path $glob -ErrorAction SilentlyContinue | Sort-Object FullName -Descending
+        foreach ($h in $hits) {
+            $probed = Invoke-PythonRealPathProbe -CandidateExe $h.FullName
+            if ($probed) { return $probed }
+        }
+    }
+
+    throw "未找到可用的真实 Python 3 解释器（已自动跳过 mise shim 与 WindowsApps 假入口）。请安装 Python 3 或通过 -PythonExe 指定真实 pythonw.exe / python.exe 路径。"
+}
+
+function Stop-ExistingMcpHubProcesses {
+    $procs = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
+        ($_.Name -ieq "python.exe" -or $_.Name -ieq "pythonw.exe") -and
+        $_.CommandLine -and
+        ($_.CommandLine -match 'mcp_hub\.py' -or $_.CommandLine -match 'pc_power_agent\.py')
+    }
+    $stopped = 0
+    foreach ($p in $procs) {
+        try {
+            Stop-Process -Id $p.ProcessId -Force -ErrorAction Stop
+            $stopped++
+        } catch {}
+    }
+    if ($stopped -gt 0) {
+        Write-Host "[OK] 已结束 $stopped 个旧的 mcp_hub 后台进程，准备干净重启..." -ForegroundColor Yellow
+        Start-Sleep -Milliseconds 400
+    }
+}
+
+# 1. 解析真实 Python 可执行路径（彻底绕开 mise shim 与 WindowsApps stub）
+$PythonExe = Resolve-RealPythonExe -ExplicitExe $PythonExe
+Write-Host "[OK] 已解析真实 Python 解释器: $PythonExe" -ForegroundColor Green
+
 # 2. 生成或读取 config.json
-if (-not (Test-Path $configPath)) {
+if (-not (Test-Path -LiteralPath $configPath)) {
     $bytes = New-Object byte[] 24
     [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
     $token = [Convert]::ToBase64String($bytes).Replace("+", "-").Replace("/", "_").TrimEnd("=")
@@ -61,12 +182,12 @@ if (-not (Test-Path $configPath)) {
     Write-Host "[OK] 保留现有配置文件: $configPath" -ForegroundColor Cyan
 }
 
-# 3. 写入无窗口启动包装器
+# 3. 写入无窗口启动包装器（使用真实底层 Python 路径）
 $launcherVbs = @"
 Option Explicit
 Dim shell, cmd
 Set shell = CreateObject("WScript.Shell")
-cmd = """$PythonExe"" ""$hubScript"" --config ""$configPath"" --log-file ""$(Join-Path $agentDir 'mcp_hub.log')"""
+cmd = """$PythonExe"" ""$hubScript"" --config ""$configPath"" --log-file ""$logPath"""
 shell.Run cmd, 0, False
 "@
 Set-Content -Path $vbsPath -Value $launcherVbs -Encoding ASCII
@@ -103,9 +224,41 @@ if ($isAdmin) {
     Write-Host "[提示] 非管理员权限跳过防火墙配置。如局域网设备无法连接，请以管理员权限放行 TCP $Port 与 UDP $DiscoveryPort (仅 LocalSubnet)。" -ForegroundColor Yellow
 }
 
+# 6. -StartNow：先温和结束旧进程，拉起无窗口后台服务，并轮询 /health 做真实健康检查
 if ($StartNow) {
+    Stop-ExistingMcpHubProcesses
     Start-Process -FilePath "wscript.exe" -ArgumentList "`"$vbsPath`""
-    Write-Host "[OK] 已在后台无窗口启动 mcp_hub.py" -ForegroundColor Green
+
+    $healthUrl = "http://127.0.0.1:${Port}/health"
+    $healthy = $false
+    $deadline = (Get-Date).AddSeconds(5)
+    while ((Get-Date) -lt $deadline) {
+        Start-Sleep -Milliseconds 250
+        try {
+            $resp = Invoke-WebRequest -Uri $healthUrl -UseBasicParsing -TimeoutSec 1 -ErrorAction Stop
+            if ($resp.StatusCode -eq 200) {
+                $healthy = $true
+                break
+            }
+        } catch {}
+    }
+
+    if ($healthy) {
+        Write-Host "[OK] 已在后台无窗口启动 mcp_hub.py（健康检查通过: $healthUrl）" -ForegroundColor Green
+    } else {
+        Write-Host "[错误] 后台启动 mcp_hub.py 后 5 秒内健康检查未通过 ($healthUrl)！" -ForegroundColor Red
+        if (Test-Path -LiteralPath $logPath) {
+            Write-Host "--- 最近日志 ($logPath) ---" -ForegroundColor Yellow
+            Get-Content -Path $logPath -Tail 15 -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "  $_" }
+        } else {
+            Write-Host "  未生成日志文件 $logPath（可能是解释器启动失败或被安全软件拦截）。" -ForegroundColor Yellow
+        }
+        $consolePy = Join-Path (Split-Path -Parent $PythonExe) "python.exe"
+        if (-not (Test-Path -LiteralPath $consolePy)) { $consolePy = $PythonExe }
+        Write-Host "  请前台运行以下命令查看详细报错：" -ForegroundColor Yellow
+        Write-Host "    & `"$consolePy`" `"$hubScript`" --config `"$configPath`"" -ForegroundColor White
+        exit 1
+    }
 }
 
 $lanIp = (Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |

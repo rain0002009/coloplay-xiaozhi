@@ -1,9 +1,21 @@
 ﻿<#
 .SYNOPSIS
-    卸载 COLO PLAY MCP Hub 的开机自启配置与防火墙规则（不会删除 config.json）。
+    停止正在运行的 mcp_hub 后台进程，并卸载开机自启配置与防火墙规则（不会删除 config.json）。
 #>
 [CmdletBinding()]
 param()
+
+$procs = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
+    ($_.Name -ieq "python.exe" -or $_.Name -ieq "pythonw.exe") -and
+    $_.CommandLine -and
+    ($_.CommandLine -match 'mcp_hub\.py' -or $_.CommandLine -match 'pc_power_agent\.py')
+}
+foreach ($p in $procs) {
+    try {
+        Stop-Process -Id $p.ProcessId -Force -ErrorAction Stop
+        Write-Host "[OK] 已停止后台进程: $($p.Name) (PID=$($p.ProcessId))" -ForegroundColor Green
+    } catch {}
+}
 
 foreach ($taskName in @("ColoPlayXiaozhiMcpHub", "ColoPlayXiaozhiPowerAgent")) {
     try {
